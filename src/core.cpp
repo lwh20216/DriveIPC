@@ -1,0 +1,180 @@
+#include "drive/core.hpp"
+
+#include "iceoryx_hoofs/internal/relocatable_pointer/base_relative_pointer.hpp"
+#include "iceoryx_hoofs/posix_wrapper/signal_watcher.hpp"
+#include "iceoryx_posh/mepoo/chunk_header.hpp"
+#include "iceoryx_posh/runtime/posh_runtime.hpp"
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <new>
+#include <sstream>
+#include <stdexcept>
+#include <sys/stat.h>
+#include <thread>
+#include <unistd.h>
+#include <zlib.h>
+
+namespace drive
+{
+namespace
+{
+constexpr const char* names[] = {"camera","lidar","radar","state","vision","cloud","radar_summary","pose","decision","stress"};
+
+class Manifest final : public Dataset
+{
+  public:
+    explicit Manifest(const std::string& file)
+    {
+        std::ifstream input(file);
+        if (!input)
+            throw std::runtime_error("cannot open manifest: " + file);
+        auto root = file.substr(0, file.find_last_of('/') + 1);
+        std::string row;
+        while (std::getline(input, row))
+        {
+            std::istringstream line(row);
+            uint64_t stamp = 0;
+            std::string stream, path;
+            if (!(line >> stamp >> stream >> path) || path.empty() || path.front() == '/'
+                || path.find("..") != std::string::npos)
+                throw std::runtime_error("invalid manifest row: " + row);
+            auto type = kind(stream);
+            if (type > Kind::State)
+                throw std::runtime_error("manifest may only contain raw sensors");
+            path = root + path;
+            struct stat info {};
+            if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 1
+                || info.st_size > MAX_BYTES)
+                throw std::runtime_error("invalid sensor file size: " + path);
+            events_.push_back({stamp, type, path, static_cast<uint32_t>(info.st_size)});
+        }
+        if (events_.empty())
+            throw std::runtime_error("empty manifest");
+        std::stable_sort(events_.begin(), events_.end(), [](const Event& a, const Event& b) { return a.stamp < b.stamp; });
+    }
+    const std::vector<Event>& events() const override { return events_; }
+    void read(const Event& event, void* target) const override
+    {
+        std::ifstream input(event.path, std::ios::binary);
+        if (!input.read(static_cast<char*>(target), event.size))
+            throw std::runtime_error("cannot read " + event.path);
+    }
+  private:
+    std::vector<Event> events_;
+};
+}
+
+Kind kind(const std::string& value)
+{
+    for (uint32_t i = 0; i < sizeof(names) / sizeof(*names); ++i)
+        if (value == names[i]) return static_cast<Kind>(i);
+    throw std::runtime_error("unknown stream " + value);
+}
+const char* name(Kind value)
+{
+    const auto i = static_cast<uint32_t>(value);
+    return i < sizeof(names) / sizeof(*names) ? names[i] : "unknown";
+}
+std::unique_ptr<Dataset> openManifest(const std::string& path)
+{
+    return std::make_unique<Manifest>(path);
+}
+Options::Options(int argc, char** argv)
+{
+    for (int i = 2; i < argc; i += 2)
+    {
+        const std::string key(argv[i]);
+        if (key.size() < 3 || key.substr(0,2) != "--" || i + 1 >= argc
+            || !items_.emplace(key.substr(2), argv[i+1]).second)
+            throw std::runtime_error("expected unique --option value pairs");
+    }
+}
+std::string Options::get(const std::string& key, const std::string& fallback) const
+{
+    auto i = items_.find(key);
+    return i == items_.end() ? fallback : i->second;
+}
+uint64_t Options::number(const std::string& key, uint64_t fallback, uint64_t min, uint64_t max) const
+{
+    const auto s = get(key, std::to_string(fallback));
+    size_t read = 0;
+    const auto x = std::stoull(s, &read);
+    if (read != s.size() || x < min || x > max)
+        throw std::runtime_error("out of range: " + key);
+    return x;
+}
+uint64_t ns()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(
+        std::chrono::steady_clock::now().time_since_epoch()).count();
+}
+bool running() { return !iox::posix::hasTerminationRequested(); }
+void waitUntil(uint64_t deadline)
+{
+    while (running() && ns() < deadline)
+        std::this_thread::sleep_for(std::chrono::nanoseconds(std::min<uint64_t>(deadline - std::min(deadline, ns()), 5000000)));
+}
+void init(const std::string& node)
+{
+    const auto full = "drv-" + node + "-" + std::to_string(getpid());
+    iox::runtime::PoshRuntime::initRuntime(iox::RuntimeName_t{iox::cxx::TruncateToCapacity, full.c_str()});
+    static_cast<void>(running());
+}
+iox::capro::ServiceDescription topic(const std::string& session, Kind stream)
+{
+    if (session.empty() || session.size() > 40)
+        throw std::runtime_error("invalid session id");
+    return {"DriveIPC", iox::capro::IdString_t{iox::cxx::TruncateToCapacity, session.c_str()},
+            iox::capro::IdString_t{iox::cxx::TruncateToCapacity, name(stream)}};
+}
+Loan::Loan(iox::popo::UntypedPublisher& p, uint32_t length) : publisher_(p)
+{
+    if (length > MAX_BYTES) throw std::runtime_error("maximum payload exceeded");
+    auto result = p.loan(sizeof(Header) + length, alignof(Header));
+    if (!result.has_error())
+        data_ = new(result.value()) Header{MAGIC, Kind::Stress, 0, 0, 0, length, 0};
+}
+Loan::~Loan() { if (data_) publisher_.release(data_); }
+Header* Loan::data() const { return data_; }
+void Loan::publish() { auto* value = data_; data_ = nullptr; publisher_.publish(value); }
+Received::Received(iox::popo::UntypedSubscriber& s, const void* data) : subscriber_(s), data_(data) {}
+Received::~Received() { subscriber_.release(data_); }
+const Header& Received::header() const
+{
+    const auto size = iox::mepoo::ChunkHeader::fromUserPayload(data_)->userPayloadSize();
+    if (size < sizeof(Header))
+        throw std::runtime_error("short IPC header");
+    const auto& h = *static_cast<const Header*>(data_);
+    if (h.magic != MAGIC || h.bytes != size - sizeof(Header) || h.stream > Kind::Stress)
+        throw std::runtime_error("invalid IPC payload");
+    return h;
+}
+const unsigned char* bytes(const Header& h) { return reinterpret_cast<const unsigned char*>(&h + 1); }
+uint32_t fingerprint(const void* data, uint32_t length)
+{
+    return crc32(0, static_cast<const Bytef*>(data), length);
+}
+Trace::Trace(const std::string& file, std::string node) : node_(std::move(node))
+{
+    if (file.empty()) return;
+    out_.open(file, std::ios::out);
+    if (!out_) throw std::runtime_error("cannot open trace " + file);
+    out_ << "event\tns\tpid\tnode\tstream\tseq\tbytes\tvalue\tsegment\toffset\textra\n";
+}
+void Trace::event(const char* e, Kind stream, uint64_t seq, uint32_t size, uint64_t value, const void* payload,
+                  double extra)
+{
+    if (!out_.is_open()) return;
+    uint64_t segment = 0, offset = 0;
+    if (payload)
+    {
+        iox::rp::BaseRelativePointer pointer(const_cast<void*>(payload));
+        segment = pointer.getId();
+        offset = pointer.getOffset();
+    }
+    out_ << e << '\t' << ns() << '\t' << getpid() << '\t' << node_ << '\t' << name(stream) << '\t' << seq
+         << '\t' << size << '\t' << value << '\t' << segment << '\t' << offset << '\t' << extra << '\n';
+    out_.flush();
+}
+} // namespace drive
