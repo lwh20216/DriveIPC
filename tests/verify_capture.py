@@ -21,11 +21,16 @@ def verify(capture, manifest, loops):
         if handle.read(8) != b"DRVLOG01":
             raise ValueError("bad recording magic")
         while block := handle.read(HEADER.size):
+            if len(block) != HEADER.size:
+                raise ValueError("truncated header")
             magic, kind, seq, utc, sent, length, _ = HEADER.unpack(block)
             assert magic == 0x44524956 and kind < 4 and sent > 0 and 0 < length <= 14*1024*1024
             stream = TYPES[kind]
             data = handle.read(length)
-            crc, = struct.unpack("<I", handle.read(4))
+            checksum = handle.read(4)
+            if len(data) != length or len(checksum) != 4:
+                raise ValueError(f"truncated capture at {stream}/{seq}")
+            crc, = struct.unpack("<I", checksum)
             assert len(data) == length and zlib.crc32(data) == crc
             assert 1 <= seq <= len(indexed[stream]) * loops and (stream, seq) not in seen
             stamp, origin = indexed[stream][(seq-1) % len(indexed[stream])]

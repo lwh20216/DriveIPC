@@ -234,9 +234,14 @@ def supervise(args, out):
         print("Publishing", out, flush=True)
         while RUN and any(children[n].poll() is None for n in senders):
             inspect_step()
+            unexpected = set(child.pid for name, child in children.items() if name != "roudi")
+            for line in read(out / "roudi.log").splitlines():
+                if "not responding" in line and any(f"-{pid} not responding" in line for pid in unexpected):
+                    raise RuntimeError("RouDi removed an active runtime after a missed heartbeat; see roudi.log")
             for name, child in children.items():
-                if name not in senders and child.poll() is not None:
-                    raise RuntimeError(f"{name} exited prematurely; see {name}.log")
+                code = child.poll()
+                if code is not None and (name not in senders or code != 0):
+                    raise RuntimeError(f"{name} exited prematurely ({code}); see {name}.log")
             time.sleep(.06)
         if RUN and any(children[n].poll() != 0 for n in senders):
             raise RuntimeError("producer failed; see process logs")

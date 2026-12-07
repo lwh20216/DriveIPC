@@ -133,6 +133,7 @@ class Dashboard final : public QWidget
         auto testsLayout = new QVBoxLayout(tests);
         auto parameters = new QHBoxLayout;
         testsLayout->addLayout(parameters);
+        loops_ = param(parameters, "回放轮次", 1, 12, 1);
         bytes_ = param(parameters, "载荷 KiB", 1, 14000, 1024);
         hz_ = param(parameters, "每发布者 Hz", 1, 2000, 100);
         samples_ = param(parameters, "样本数", 2, 5000, 100);
@@ -165,6 +166,7 @@ class Dashboard final : public QWidget
             {
                 current_ = dir;
                 const auto config = QJsonDocument::fromJson(read(path(current_,"result.json"))).object()["config"].toObject();
+                if (config.contains("loops")) loops_->setValue(config["loops"].toInt());
                 if (config.contains("bytes")) bytes_->setValue(config["bytes"].toInt()/1024);
                 if (config.contains("hz")) hz_->setValue(config["hz"].toInt());
                 if (config.contains("samples")) samples_->setValue(config["samples"].toInt());
@@ -336,7 +338,7 @@ class Dashboard final : public QWidget
                 "--delay-ms",QString::number(delay_->value())};
             if (mode == "bench") options += QStringList{"--consumers",QString::number(peers_->value())};
             else options += QStringList{"--manifest",manifest_,"--scenario",mode,"--control",control_,
-                "--loops","3","--queue",QString::number(fifo_->value()),"--producers",QString::number(producers_->value()),
+                "--loops",QString::number(loops_->value()),"--queue",QString::number(fifo_->value()),"--producers",QString::number(producers_->value()),
                 "--qos",qos_->currentText()};
             tabs_->setCurrentIndex(mode=="bench" ? 4 : mode=="pool" ? 2 : 0);
         }
@@ -613,7 +615,7 @@ class Dashboard final : public QWidget
     QTableWidget* pools_;
     QListWidget* history_;
     QTabWidget* tabs_;
-    QSpinBox *bytes_,*hz_,*samples_,*peers_,*producers_,*delay_,*fifo_;
+    QSpinBox *loops_,*bytes_,*hz_,*samples_,*peers_,*producers_,*delay_,*fifo_;
     QComboBox* qos_;
 };
 }

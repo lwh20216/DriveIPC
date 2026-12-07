@@ -37,3 +37,5 @@ python3 tools/bench.py --roudi "$PWD/build-deps/prefix/bin/iox-roudi" \
 - RSS 跨进程包含重复页，报告只列进程实际 RSS/PSS。全系统共享内存、进程 RSS、应用 pool 的 chunk 使用量属于不同指标。
 
 同一实际 LiDAR 文件为 4,767,960 字节。40 Hz、两个消费者的两轮试验，iceoryx P95 为 1.096–1.130 ms，POSIX shm 为 1.028–1.364 ms，UDS 为 7.197–7.307 ms，Pipe 为 19.644–23.072 ms。 [真实载荷原始结果](benchmark-real-lidar.csv)
+
+虚拟机整体暂停时，应用心跳可能超过上游默认监测阈值。一次桌面验证的 RouDi 日志显示多个进程同时超过约 5.4 秒没有回应，随后录制被判为失败。监督器把这种情况标为失败并保留日志；可以重新启动一轮。实验没有修改上游心跳或隐去异常。

@@ -2,7 +2,7 @@
 
 ## 第一次运行
 
-先按 README 安装依赖，执行 DRIVE_QT=ON tools/build.sh。工具构建固定上游版本或复用 ICEORYX_PREFIX。运行 tools/demo.sh，在 runs 下找到结果 JSON、内省 TSV、每个进程的日志和 capture.drive。首次按字节对象下载约 505 MiB。真实样本完整发布一次约 6 秒，工作台默认循环三次。用 python3 tests/verify_capture.py 接录制文件和原始 manifest.tsv 验证，包括多循环时的 --loops 参数。
+先按 README 安装依赖，执行 DRIVE_QT=ON tools/build.sh。工具构建固定上游版本或复用 ICEORYX_PREFIX。运行 tools/demo.sh，在 runs 下找到结果 JSON、内省 TSV、每个进程的日志和 capture.drive。首次按字节对象下载约 505 MiB。真实样本完整发布一次约 6 秒，工作台默认循环一次，可在性能页调整回放轮次。用 python3 tests/verify_capture.py 接录制文件和原始 manifest.tsv 验证，包括多循环时的 --loops 参数。
 
 RouDi 无法启动时检查是否已经在跑其他冰羚工程、共享内存是否足够、roudi.log 是否加载正确配置。个别进程未 READY 就先看对应日志。依赖 qt-cmake 的用户也可在 Qt Creator 打开 CMakeLists.txt，选 Desktop GCC，并设置 DRIVE_QT=ON、依赖路径和 DRIVE_ROUDI_EXECUTABLE，选择 drive-console 运行。
 
