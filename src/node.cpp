@@ -1,4 +1,6 @@
 #include "drive/core.hpp"
+#include "drive/processing.hpp"
+#include "drive/scene.hpp"
 #include "iceoryx_posh/popo/wait_set.hpp"
 #include <array>
 #include <cmath>
@@ -6,7 +8,6 @@
 #include <iostream>
 #include <iterator>
 #include <limits>
-#include <png.h>
 #include <stdexcept>
 #include <unistd.h>
 
@@ -106,104 +107,31 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
     }
 }
 
-struct Pixels
-{
-    png_image info{};
-    std::vector<unsigned char> gray;
-    explicit Pixels(const Header& h)
-    {
-        info.version = PNG_IMAGE_VERSION;
-        if (!png_image_begin_read_from_memory(&info, bytes(h), h.bytes))
-            throw std::runtime_error("invalid PNG frame");
-        if (info.width > 5000 || info.height > 5000)
-        {
-            png_image_free(&info);
-            throw std::runtime_error("PNG dimensions too large");
-        }
-        info.format = PNG_FORMAT_GRAY;
-        gray.resize(PNG_IMAGE_SIZE(info));
-        if (!png_image_finish_read(&info, nullptr, gray.data(), 0, nullptr))
-        {
-            png_image_free(&info);
-            throw std::runtime_error("PNG decode failed");
-        }
-    }
-    ~Pixels() { png_image_free(&info); }
-};
-
-Result vision(const Header& h)
-{
-    const Pixels png(h);
-    uint64_t edge = 0, total = 0, samples = 0;
-    for (unsigned y = 4; y < png.info.height; y += 4)
-        for (unsigned x = 4; x < png.info.width; x += 4)
-        {
-            const auto p = png.gray[y * png.info.width + x];
-            total += p;
-            ++samples;
-            edge += std::abs(int(p) - png.gray[y * png.info.width + x - 4]) > 28;
-        }
-    return {edge, samples ? double(total) / samples : 0, double(png.info.width), double(png.info.height)};
-}
-
-Result cloud(const Header& h)
-{
-    constexpr auto stride = 6 * sizeof(float);
-    if (h.bytes % stride) throw std::runtime_error("Boreas point layout requires 6 float32 fields");
-    uint64_t inSector = 0;
-    auto nearest = std::numeric_limits<double>::infinity();
-    for (uint32_t i = 0; i < h.bytes; i += stride)
-    {
-        std::array<float, 3> point{};
-        std::memcpy(point.data(), bytes(h) + i, sizeof(point));
-        const auto x = point[0], y = point[1], z = point[2];
-        if (x > 1.0f && x < 60.0f && std::abs(y) < 1.8f && z > -1.25f && z < 1.9f)
-        {
-            ++inSector;
-            nearest = std::min(nearest, double(x));
-        }
-    }
-    return {inSector, std::isfinite(nearest) ? nearest : -1.0, double(h.bytes / stride), 0};
-}
-
-Result radar(const Header& h)
-{
-    const Pixels png(h);
-    if (png.info.width < 100 || png.info.height < 2)
-        throw std::runtime_error("invalid Navtech polar scan");
-    uint64_t count = 0;
-    int maximum = 0;
-    int maxBin = 0;
-    for (uint32_t row = 0; row < png.info.height; ++row)
-        for (uint32_t col = 28; col < png.info.width; ++col)
-        {
-            const auto p = png.gray[row * png.info.width + col];
-            if (p > 160) ++count;
-            if (p > maximum) { maximum = p; maxBin = static_cast<int>(col) - 11; }
-        }
-    return {count, maxBin * 0.0596, double(maximum), double(png.info.height)};
-}
-
 template<class T>
-T unpack(const Header& h)
+T unpack(const Header& h, bool allowDetail = false)
 {
-    if (h.bytes != sizeof(T)) throw std::runtime_error("unexpected typed body size");
+    if (h.bytes < sizeof(T) || (!allowDetail && h.bytes != sizeof(T))) throw std::runtime_error("unexpected typed body size");
     T value{};
     std::memcpy(&value, bytes(h), sizeof(T));
     return value;
 }
 
 template<class T>
-void emit(iox::popo::UntypedPublisher& publisher, Kind stream, const Header& input, const T& result, Trace& log)
+void emit(iox::popo::UntypedPublisher& publisher, Kind stream, const Header& input, const T& result, Trace& log,
+          const std::vector<unsigned char>* detail = nullptr, uint32_t format = 0)
 {
-    Loan loan(publisher, sizeof(T));
+    const auto size = sizeof(T) + (detail ? detail->size() : 0);
+    Loan loan(publisher, static_cast<uint32_t>(size));
     if (!loan.data())
     {
-        log.event("loan_failed", stream, input.sequence, sizeof(T));
+        log.event("loan_failed", stream, input.sequence, static_cast<uint32_t>(size));
         return;
     }
     auto& header = *loan.data();
-    std::memcpy(const_cast<unsigned char*>(bytes(header)), &result, sizeof(T));
+    auto* target = const_cast<unsigned char*>(bytes(header));
+    std::memcpy(target, &result, sizeof(T));
+    if (detail && !detail->empty()) std::memcpy(target+sizeof(T), detail->data(), detail->size());
+    header.reserved = format;
     fillHeader(header, stream, input.sequence, input.utcUs);
     log.event("publish", stream, header.sequence, header.bytes, header.sentNs, &header);
     loan.publish();
@@ -222,6 +150,7 @@ class Logic
             if (!record_) throw std::runtime_error("cannot open recording: " + target);
             record_.write("DRVLOG01", 8);
         }
+        if (role_ == "scene") scene_ = std::make_unique<SceneSink>(args.get("output"));
         if (role_ == "vision") output_ = Kind::Vision;
         if (role_ == "cloud") output_ = Kind::Cloud;
         if (role_ == "radar") output_ = Kind::RadarResult;
@@ -241,13 +170,21 @@ class Logic
             record_.write(reinterpret_cast<const char*>(&sum), sizeof(sum));
             if (!record_) throw std::runtime_error("record write failed");
         }
-        if (role_ == "vision") result(h, vision(h));
-        if (role_ == "cloud") result(h, cloud(h));
-        if (role_ == "radar") result(h, radar(h));
+        if (role_ == "vision") processed(h, visionResult(h));
+        if (role_ == "cloud") processed(h, cloudResult(h));
+        if (role_ == "radar") processed(h, radarResult(h));
+        if (scene_) scene_->accept(h);
         if (role_ == "fusion") fuse(h);
         if (role_ == "planning") plan(h);
     }
+    void finish() { if (scene_) scene_->flush(); }
   private:
+    void processed(const Header& h, const Processed& r)
+    {
+        const auto size = static_cast<uint32_t>(sizeof(Result)+r.detail.size());
+        trace_.event("result", output_, h.sequence, size, r.summary.count, nullptr, r.summary.a);
+        emit(*publish_, output_, h, r.summary, trace_, &r.detail, r.format);
+    }
     void result(const Header& h, const Result& r)
     {
         trace_.event("result", output_, h.sequence, sizeof(r), r.count, nullptr, r.a);
@@ -278,7 +215,7 @@ class Logic
     }
     void plan(const Header& h)
     {
-        if (h.stream == Kind::Cloud) { lastCloud_ = unpack<Result>(h); cloudUs_ = h.utcUs; return; }
+        if (h.stream == Kind::Cloud) { lastCloud_ = unpack<Result>(h, true); cloudUs_ = h.utcUs; return; }
         if (h.stream == Kind::Vision) { visionUs_ = h.utcUs; return; }
         const auto pose = unpack<Vehicle>(h);
         const auto current = [&](uint64_t time) {
@@ -293,6 +230,7 @@ class Logic
     Kind output_ = Kind::Stress;
     std::unique_ptr<iox::popo::UntypedPublisher> publish_;
     std::ofstream record_;
+    std::unique_ptr<SceneSink> scene_;
     uint64_t delay_ = 0;
     uint64_t nearestRadarUs_ = 0, lastUs_ = 0, cloudUs_ = 0, visionUs_ = 0;
     Vehicle last_{};
@@ -309,6 +247,7 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
     else if (role == "planning") streams = {Kind::Vision, Kind::Cloud, Kind::Pose};
     else if (role == "record") streams = {Kind::Camera, Kind::Lidar, Kind::Radar, Kind::State};
     else if (role == "monitor") streams = {Kind::Camera, Kind::Lidar, Kind::Radar, Kind::State, Kind::Decision};
+    else if (role == "scene") streams = {Kind::Vision, Kind::Cloud, Kind::RadarResult, Kind::Pose, Kind::Decision};
     else if (role == "slow") streams = {kind(args.get("stream", "lidar"))};
     else throw std::runtime_error("unknown consumer role " + role);
     Logic logic(role, log, args, session);
@@ -362,6 +301,7 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
             }
         }
     }
+    logic.finish();
 }
 
 void reserve(const Options& args, const std::string& session, Trace& log)

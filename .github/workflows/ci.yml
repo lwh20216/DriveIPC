@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       real_data:
-        description: Download and verify the real Boreas clip (~505 MiB)
+        description: Download and verify the MAN TruckScenes mini scene (~131 MiB)
         type: boolean
         default: false
 permissions:
@@ -17,7 +17,7 @@ jobs:
       - uses: actions/checkout@v4
       - run: |
           sudo apt-get update
-          sudo apt-get install -y cmake ninja-build libacl1-dev libpng-dev zlib1g-dev qt6-base-dev
+          sudo apt-get install -y cmake ninja-build libacl1-dev libpng-dev libjpeg-dev zlib1g-dev qt6-base-dev
       - name: Build DriveIPC and iceoryx Classic
         run: DRIVE_QT=ON JOBS=2 tools/build.sh
       - name: Exercise transports and recovery
@@ -25,5 +25,5 @@ jobs:
       - name: Verify real dataset capture
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.real_data }}
         run: |
-          python3 tools/boreas.py data/boreas
-          python3 tests/integration.py --bin build --roudi "$PWD/build-deps/prefix/bin/iox-roudi" --manifest "$PWD/data/boreas/manifest.tsv"
+          python3 tools/truckscenes.py data/truckscenes
+          python3 tests/integration.py --bin build --roudi "$PWD/build-deps/prefix/bin/iox-roudi" --manifest "$PWD/data/truckscenes/manifest.tsv"

@@ -144,6 +144,7 @@ def supervise(args, out):
     action_log = out / "control.log"
     gate = out / "start"
     inspect_run = []
+    archived = {}
     control = Path(args.control) if args.control else None
     def spawn(label, argv):
         with (out / f"{label}.log").open("wb") as log:
@@ -158,6 +159,12 @@ def supervise(args, out):
         if label in children:
             finish(children[label])
             children.pop(label)
+    def ready(labels):
+        for label in labels:
+            code = children[label].poll()
+            if code is not None:
+                raise RuntimeError(f"{label} exited before publishing ({code}); see {label}.log")
+        return all("READY " in read(out / f"{label}.log") for label in labels)
     def slow():
         nonlocal dynamic, generation
         if dynamic is None:
@@ -173,7 +180,13 @@ def supervise(args, out):
             else:
                 terminate(dynamic)
             dynamic = None
-    def inspect_step():
+    def inspect_step(active=False):
+        if active:
+            for filename in ("ports.tsv", "queues.tsv", "processes.tsv", "maps.tsv", "system.tsv", "throughput.tsv", "discovery.tsv"):
+                content = read(out / filename)
+                if content and content != archived.get(filename):
+                    archived[filename] = content
+                    atomic(out / ("active-" + filename), content)
         pools = out / "pools.tsv"
         if pools.exists():
             content = read(pools)
@@ -217,23 +230,24 @@ def supervise(args, out):
                 senders.append(label)
                 node(label, "stress", "--gate", gate, "--bytes", args.bytes, "--hz", args.hz,
                      "--count", args.samples, "--seq-base", index * args.samples, "--qos", args.qos)
-            wait_for(lambda: all("READY " in read(out / f"{n}.log") for n in ["fast", "slow", *senders]),
+            wait_for(lambda: ready(["fast", "slow", *senders]),
                      12, "stress topology did not connect")
         else:
-            for label in ("vision", "cloud", "radar", "fusion", "planning", "monitor", "record"):
-                switch = ("--output", out / "capture.drive") if label == "record" else ()
+            consumers = ("vision", "cloud", "radar", "fusion", "planning", "monitor", "record", "scene")
+            outputs = {"record": "capture.drive", "scene": "scene.json"}
+            for label in consumers:
+                switch = ("--output", out / outputs[label]) if label in outputs else ()
                 node(label, "consume", "--role", label, "--queue", args.queue, "--qos", args.qos, *switch)
             senders = ["pub-" + sensor for sensor in ("camera", "lidar", "radar", "state")]
             for label in senders:
                 node(label, "publish", "--stream", label[4:], "--manifest", args.manifest,
                      "--gate", gate, "--loops", args.loops, "--qos", args.qos)
-            wait_for(lambda: all("READY " in read(out / f"{n}.log")
-                     for n in ["vision", "cloud", "radar", "fusion", "planning", "monitor", "record", *senders]),
+            wait_for(lambda: ready([*consumers, *senders]),
                      13, "real-world topology did not connect")
         atomic(gate, str(time.monotonic_ns() + 500_000_000))
         print("Publishing", out, flush=True)
         while RUN and any(children[n].poll() is None for n in senders):
-            inspect_step()
+            inspect_step(active=all(children[n].poll() is None for n in senders))
             unexpected = set(child.pid for name, child in children.items() if name != "roudi")
             for line in read(out / "roudi.log").splitlines():
                 if "not responding" in line and any(f"-{pid} not responding" in line for pid in unexpected):
@@ -248,6 +262,11 @@ def supervise(args, out):
         if RUN:
             for _ in range(12):
                 inspect_step()
+                for name, child in children.items():
+                    if name not in senders and child.poll() is not None:
+                        raise RuntimeError(f"{name} exited while draining; see {name}.log")
+                if not RUN:
+                    break
                 time.sleep(.08)
         return "passed" if RUN else "stopped"
     finally:
@@ -260,7 +279,10 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bin", type=Path, default=ROOT / "build")
     p.add_argument("--roudi", default=os.getenv("ROUDI", shutil.which("iox-roudi") or "iox-roudi"))
-    p.add_argument("--manifest", type=Path, default=ROOT / "data/boreas/manifest.tsv")
+    default_manifest = ROOT / "data/truckscenes/manifest.tsv"
+    if not default_manifest.is_file():
+        default_manifest = ROOT / "data/boreas/manifest.tsv"
+    p.add_argument("--manifest", type=Path, default=default_manifest)
     p.add_argument("--output", type=Path)
     p.add_argument("--control", type=Path)
     p.add_argument("--redis", type=Path)
@@ -300,7 +322,8 @@ def main():
     if result["status"] == "passed" and a.scenario == "replay":
         raw = {"camera", "lidar", "radar", "state"}
         missing = any(result["streams"].get("record/" + stream, {}).get("missing_sequences", 1) for stream in raw)
-        if missing or result["loan_failures"]:
+        scene = json.loads(read(out / "scene.json") or "{}").get("streams", {})
+        if missing or result["loan_failures"] or not {"vision","cloud","radar_summary","pose","decision"} <= set(scene):
             result["status"] = "degraded"
     atomic(out / "result.json", json.dumps(result, indent=2) + "\n")
     if a.redis:

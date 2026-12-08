@@ -6,14 +6,14 @@
 
 | 实采数据 | Wire 结构 | 当前业务处理 |
 | --- | --- | --- |
-| Blackfly 2448×2048 | 官方 PNG 字节 | libpng 解码并计算平均亮度和抽样边缘数量 |
-| Velodyne Alpha Prime | float32 x/y/z、强度、通道、时间 | 区域点过滤、最近前向距离 |
-| Navtech CIR204-H | 带 11 字节元数据的极坐标 PNG | 统计强回波和峰值 bin，按 0.0596 m/bin 换算；显示原始强度 |
-| Applanix 后处理状态 | 5 个小端 double | 短时间运动预测与位置加权；雷达摘要只参与时间新鲜度标记 |
+| TruckScenes 前左相机 1980×943 | 官方 JPEG 字节 | libjpeg 灰度解码，计算平均亮度、抽样边缘数量和边缘预览 |
+| TruckScenes 前上方 LiDAR | 六个 float32 字段，前四个是车体坐标 x/y/z 与强度，后两个保留 | 区域过滤、最近前向点、1 m 平面占用格 |
+| TruckScenes 车头左右雷达 | `DCR1`、`uint32` 点数，逐点存储 `x y z vx vy vz rcs radial`，字段为 float32 | 车体区域回波过滤，输出位置和相对径向速度 |
+| TruckScenes 车辆位姿和底盘速度 | 5 个小端 double（`x y z speed yaw`） | 短时间运动预测与位置加权，雷达摘要只参与时间新鲜度标记 |
 
-离线规则根据视觉、点云和定位消息的 UTC 时间差是否小于 0.5 秒，输出 0/1/2 诊断码。定位没有把雷达测量当作位置观测；如需完整融合，需要额外的校准和物理观测模型。合成 stress 工位单独用于施加压力。 [Boreas 传感器参考](https://github.com/utiasASRL/pyboreas/blob/master/DATA_REFERENCE.md)
+离线规则根据视觉、点云和定位消息的 UTC 时间差与前向点位置输出 0/1/2 诊断码。定位用车辆状态的量测和速度做平滑，雷达摘要只提供新鲜度信息。`scene` 订阅这五路结果，在释放 iceoryx 样本前复制处理后的少量预览数据，落盘为 `scene.json` 和 `scene-history.jsonl`。Qt 将雷达和占用格投影为 BEV，另外以虚框叠加按时间匹配的官方 3D 标注。虚框由数据集标注文件提供。 [TruckScenes 官方数据结构](https://github.com/TUMFTM/truckscenes-devkit/blob/main/docs/schema_truckscenes.md)
 
-支持新数据源的方法是实现 Dataset 接口或生成 manifest.tsv。每行依次为采集 UTC 微秒、传感器名、相对载荷路径。入口约定原始格式，不同硬件格式需在适配器转码。VoD 访问涉及核验资格，ZOD 也适合作为后续候选；Boreas 原始四路齐全且可匿名按对象下载。 [VoD](https://intelligent-vehicles.org/datasets/view-of-delft/) · [ZOD](https://zod.zenseact.com/)
+支持新数据源的方法是实现 `Dataset` 接口或生成 `manifest.tsv`。每行依次为整数 UTC 微秒、传感器名、相对载荷路径。`tools/truckscenes.py` 从官方 ZIP 按需读取，利用标定将 LiDAR、雷达转换到自车坐标，右雷达帧最多配对 40 ms 内的左雷达帧。Boreas 适配器继续使用 PNG 相机、六字段 LiDAR、Navtech 极坐标强度及 Applanix 位姿。Navtech 的订阅结果可用极坐标强度推得回波位置，速度字段只用于 TruckScenes 这类有真实相对速度的点云。 [Boreas 传感器参考](https://github.com/utiasASRL/pyboreas/blob/master/DATA_REFERENCE.md)
 
 ## 调用链和链接
 
@@ -22,7 +22,7 @@
 3. driveipc consume → WaitSet → UntypedSubscriber::take → Received → Logic::consume。局部 RAII 对象离开作用域后释放引用。边缘、前向点、雷达摘要和姿态各自向下游发布。
 4. driveipc inspect 的 Listener 接收进程主题，ServiceDiscovery 查询注册服务，类型化订阅采集 pool、port、queue 和 throughput。CPU 与内存使用 Linux /proc，统计快照原子重命名提交。
 5. drive-console 通过 QProcess 调同一监督器；日志、TSV 与 JSON 支持独立运行和回看。Redis 保存在私有 Unix socket 上的 AOF；每次结果和配置作为一个条目持久化。
-6. CMake 静态 drive-core 使用 C++14、zlib、iceoryx_posh 和 Threads。driveipc 另链接 libpng；drive-bench 链接 core。启用 DRIVE_QT 会追加 C++17 的 drive-console（Qt Widgets）。Python 标准库负责下载、进程编排与汇总。
+6. CMake 静态 `drive-core` 使用 C++14、zlib、iceoryx_posh 和 Threads。`driveipc` 另链接 libpng 和 libjpeg，`drive-bench` 链接 `drive-core`。启用 `DRIVE_QT` 会追加 C++17 的 `drive-console`（Qt Widgets）。Python 标准库负责下载、进程编排与汇总。
 
 录制从 DRVLOG01 开始，随后为 40 字节小端 Header、payload 和 payload CRC32。Header 包含 magic、类型、序号、UTC 微秒、发送单调时间与长度。格式按 Linux x86-64 设计。tests/verify_capture.py 对照原始文件验证字节、序号与 UTC。
 
@@ -39,6 +39,6 @@
 - 应用埋点记录 loan、publish、take、release 与 Chunk 身份。release 是本地引用结束。其他队列、消费者和发布端可以仍持有同一个块。池变化和恢复申请是回收证据；界面没有读取内部实时引用计数。
 - 不同内省 topic 非原子联合快照。短暂变化可能落在采样周期之间，队列索引关联时须考虑端口动态变化。
 - CPU 是 CPU jiffies 的周期差值，以单核 100% 表示。RSS 可能重复计入共享页，PSS 取自 smaps_rollup，无法读时标为 -1。系统 Shmem 和 /dev/shm 使用量面向整台虚拟机。
-- 零拷贝指同机已发布 Chunk 的 payload。源文件读取、PNG 解码、业务计算和落盘分别产生开销。
+- 零拷贝指同机已发布 Chunk 的 payload。源文件读取、JPEG/PNG 解码、业务计算、SR 快照以及录制分别产生开销。
 
 [iceoryx Classic v2.0.8 源码](https://github.com/eclipse-iceoryx/iceoryx/tree/v2.0.8)

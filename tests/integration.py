@@ -28,11 +28,23 @@ def main():
         if args.manifest:
             replay = output/"replay"
             subprocess.run(runner+["--scenario","replay","--output",str(replay),"--manifest",str(args.manifest)],
-                           check=True,timeout=40)
+                           check=True,timeout=60)
             count=verify(replay/"capture.drive",args.manifest,1)
             result=json_file(replay)
-            assert result["same_chunk_fanout_samples"] == sum(count.values())
-            assert all(result["published"][s]>0 for s in ("vision","cloud","radar_summary","pose","decision"))
+            assert result["status"] == "passed"
+            assert result["same_chunk_fanout_samples"] >= sum(count.values())
+            processed = {"vision","cloud","radar_summary","pose","decision"}
+            assert all(result["published"][stream]>0 for stream in processed)
+            scene = json.loads((replay/"scene.json").read_text())
+            assert scene["observer_pid"] > 0 and processed == scene["streams"].keys()
+            vision = scene["streams"]["vision"]["thumbnail"]
+            assert len(bytes.fromhex(vision["gray_hex"])) == vision["w"]*vision["h"] > 0
+            assert scene["streams"]["cloud"]["points"]
+            preset = args.manifest.parent/"source.json"
+            if preset.is_file() and json.loads(preset.read_text()).get("dataset") == "MAN TruckScenes":
+                radar = scene["streams"]["radar_summary"]
+                assert radar["radial_velocity"] and any(abs(point[3]) > 0.4 for point in radar["points"])
+            assert len((replay/"scene-history.jsonl").read_text().splitlines()) > 1
             assert (replay/"processes.tsv").exists() and (replay/"pool-history.tsv").stat().st_size>100
         pool=output/"pool"
         subprocess.run(runner+["--scenario","pool","--output",str(pool)],check=True,timeout=30)

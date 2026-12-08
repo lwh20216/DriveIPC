@@ -6,6 +6,9 @@ version = 1
 size = 4096
 count = 192
 [[segment.mempool]]
+size = 131072
+count = 40
+[[segment.mempool]]
 size = 2097152
 count = 32
 [[segment.mempool]]

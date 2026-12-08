@@ -2,12 +2,12 @@
 
 [简体中文](README.md)
 
-DriveIPC is an offline, multi-process AD domain-controller communication lab for Linux. Native C++14 nodes exchange real camera, lidar, millimeter-wave radar and motion data from Boreas through iceoryx Classic **v2.0.8**. The optional C++17 Qt 6 console provides process controls, real device previews, discovery and pool snapshots, and IPC benchmark plots. Experiment configuration and history go to Redis; large sensor packets use shared memory.
+DriveIPC is an offline, multi-process driving domain controller communication lab for Linux. C++14 nodes exchange real camera, lidar, millimeter-wave radar, and vehicle state data through iceoryx Classic **v2.0.8**. The C++17 Qt 6 console shows source frames, a bird’s-eye view of actual subscriber results, and readable and raw views of topology, shared memory, and Linux process metrics. Redis stores experiment history and configuration.
 
-![DriveIPC sensor view](docs/driveipc.png)
+![DriveIPC topology view](docs/driveipc.png)
 
 ```bash
-sudo apt-get install build-essential cmake ninja-build git libacl1-dev libpng-dev zlib1g-dev python3
+sudo apt-get install build-essential cmake ninja-build git libacl1-dev libpng-dev libjpeg-dev zlib1g-dev python3
 sudo apt-get install qt6-base-dev redis-server redis-tools
 DRIVE_QT=ON tools/build.sh
 tools/demo.sh --redis runs/redis
@@ -15,8 +15,8 @@ tools/demo.sh --qt
 ctest --test-dir build --output-on-failure
 ```
 
-The downloader uses the public Boreas object store and prepares a synchronized six-second slice of the original journey. Plan for about 505 MiB of dataset downloads and additional disk space for sensor recordings. The build script can reuse an installed SDK through `ICEORYX_PREFIX`. Set `DRIVE_EXTRA_PREFIX` for a separate Qt SDK. Headless operation and benchmarks use the same native core.
+By default, the downloader prepares a 19.5-second urban turn from MAN TruckScenes mini. HTTP range requests fetch about 118 MiB of sensor ZIP data plus about 13 MiB of metadata. `DRIVE_DATASET=boreas tools/demo.sh --qt` prepares and opens the older Boreas preset. Use `ICEORYX_PREFIX` for an existing iceoryx install or `DRIVE_EXTRA_PREFIX` for a separate Qt SDK. Headless operation and benchmarks use the same native core. [MAN TruckScenes](https://registry.opendata.aws/man-truckscenes/)
 
-The implemented data processing consists of image statistics, a lidar-sector summary, polar radar intensity statistics, kinematic smoothing of published Applanix poses, and a downstream offline decision demonstration. The comparison covers pipes, Unix stream sockets, mmap'd POSIX shared memory and iceoryx using the same bytes and receiver workload. Application traces identify a chunk by segment plus offset; actual RouDi introspection supplies pool and topology data. See the [architecture](docs/ARCHITECTURE.md), [workbench and source guide](docs/LEARN.md), [results](docs/EXPERIMENTS.md), and [license notices](THIRD_PARTY.md).
+The subscriber view combines a native camera edge preview, lidar grid occupancy, radar points with signed relative radial speed, smoothed vehicle state, and an offline diagnostic rule. Official 3D annotations are available as a toggleable reference overlay. The benchmark compares pipes, Unix stream sockets, POSIX shared memory and iceoryx with the same payload and receiver workload. Application traces identify each chunk by segment and relative offset. RouDi introspection supplies pool and topology data. [Architecture](docs/ARCHITECTURE.md) · [Workbench guide](docs/LEARN.md) · [Results](docs/EXPERIMENTS.md) · [License notices](THIRD_PARTY.md)
 
-Source code is MIT licensed. Boreas data and dataset imagery are attributed to UTIAS ASRL and licensed CC BY 4.0. [Boreas dataset](https://registry.opendata.aws/boreas/)
+Project code is MIT licensed. MAN TruckScenes data is under CC BY-NC-SA 4.0 and Boreas data is under CC BY 4.0. Raw sensor data and recordings are downloaded or generated locally. [MAN TruckScenes](https://registry.opendata.aws/man-truckscenes/) · [Boreas](https://registry.opendata.aws/boreas/)
