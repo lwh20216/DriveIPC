@@ -177,6 +177,7 @@ class Logic
         if (role_ == "fusion") fuse(h);
         if (role_ == "planning") plan(h);
     }
+    void afterDispatch() { if (scene_) scene_->refresh(); }
     void finish() { if (scene_) scene_->flush(); }
   private:
     void processed(const Header& h, const Processed& r)
@@ -300,6 +301,7 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
                 log.event("release", streams[i], seq, length);
             }
         }
+        logic.afterDispatch();
     }
     logic.finish();
 }

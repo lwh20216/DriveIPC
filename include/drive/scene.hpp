@@ -8,6 +8,14 @@ namespace drive
 {
 // TruckScenes radar adapter: eight float32 fields per return, in ego coordinates.
 constexpr uint32_t RADAR_CLOUD_MAGIC = 0x31524344; // DCR1, little endian
+constexpr uint32_t CLOUD_HEIGHT_MAGIC = 0x31484344; // DCH1
+constexpr int GRID_FORWARD = 80;
+constexpr int GRID_LATERAL = 60;
+constexpr int GRID_BACK = 12;
+constexpr int GRID_HALF_WIDTH = GRID_LATERAL/2;
+constexpr int FRONT_START_M = 6;
+constexpr int FRONT_LIMIT_M = 60;
+constexpr float FRONT_HALF_WIDTH_M = 1.8f;
 struct RadarPoint
 {
     float x, y, z, vx, vy, vz, rcs, radial;
@@ -46,6 +54,7 @@ class SceneSink
   public:
     explicit SceneSink(std::string path);
     void accept(const Header& header);
+    void refresh();
     void flush();
   private:
     struct Entry
@@ -58,5 +67,6 @@ class SceneSink
     std::string path_;
     std::map<Kind, Entry> frames_;
     uint64_t lastSnapshot_ = 0;
+    bool dirty_ = false;
 };
 } // namespace drive

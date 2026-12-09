@@ -32,6 +32,7 @@ QImage radarImage(const QByteArray& packet);
 
 class RoadView;
 class RouteView;
+class SrView;
 
 class SubscriberPanel final : public QWidget
 {
@@ -39,10 +40,15 @@ class SubscriberPanel final : public QWidget
     explicit SubscriberPanel(QWidget* parent = nullptr);
     void loadDataset(const QString& manifest, const std::vector<drive::Event>& states);
     void refresh(const QString& directory, bool active);
+    void seekArchive(double position);
+    void selectLayer(const QString& layer);
+    void showRaw();
 
   private:
     void display(const QByteArray& row);
     void selectHistory(int index);
+    bool measuredPose(quint64 time,drive::Vehicle& pose) const;
+    QJsonArray referenceObjects(quint64 time,quint64& gap) const;
     QString current_;
     QByteArray latest_;
     QJsonArray annotations_;
@@ -53,6 +59,7 @@ class SubscriberPanel final : public QWidget
     bool active_ = false;
     QTabWidget* tabs_;
     RoadView* road_;
+    SrView* scene_;
     QLabel* clock_;
     QLabel* legend_;
     QLabel* timing_;
@@ -63,6 +70,7 @@ class SubscriberPanel final : public QWidget
     QLabel* decision_;
     QLabel* thumbnail_;
     QCheckBox* showLabels_;
+    QComboBox* layers_;
     QSlider* slider_;
     QLabel* timeline_;
     QPlainTextEdit* raw_;

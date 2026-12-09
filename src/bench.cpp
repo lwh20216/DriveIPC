@@ -1,4 +1,4 @@
-#include "drive/core.hpp"
+#include "drive/workload.hpp"
 #include "iceoryx_posh/popo/wait_set.hpp"
 #include <algorithm>
 #include <atomic>
@@ -97,17 +97,22 @@ class Shared
     std::atomic<uint64_t>* published_ = nullptr;
 };
 
-Ack receiveFrame(const Header& h, uint64_t seq, uint32_t size, uint64_t delay)
+Ack receiveFrame(const Header& h, uint64_t seq, uint32_t size, uint64_t utc, uint64_t delay)
 {
     const auto at = ns();
-    ensure(h.magic == MAGIC && h.sequence == seq && h.bytes == size, "invalid benchmark message");
+    ensure(h.magic == MAGIC && h.sequence == seq && h.bytes == size && h.utcUs == utc, "invalid benchmark message");
     const auto checksum = fingerprint(bytes(h), size);
     if (delay) waitUntil(ns() + delay);
     return {seq, at, checksum};
 }
 
-void child(Method method, Channel link, Shared& shared, const std::string& session, uint32_t size,
-           uint64_t count, uint64_t delay)
+const RecordedFrame* atSequence(const RecordedWorkload& source,uint64_t sequence)
+{
+    return source.frames.empty() ? nullptr : &source.frames[(sequence-1)%source.frames.size()];
+}
+
+void child(Method method, Channel link, Shared& shared, const std::string& session, uint32_t capacity,
+           const RecordedWorkload& source, uint64_t count, uint64_t delay)
 {
     Ack reply{};
     if (method == Method::Iceoryx)
@@ -126,31 +131,38 @@ void child(Method method, Channel link, Shared& shared, const std::string& sessi
         transfer(link.ack[1], &reply, sizeof(reply), true);
         for (uint64_t seq = 1; seq <= count; ++seq)
         {
+            const auto* frame=atSequence(source,seq);
             wait.timedWait(iox::units::Duration::fromSeconds(8));
             auto msg = sub.take();
             ensure(!msg.has_error(), "bench iceoryx take timeout");
-            { Received value(sub, msg.value()); reply = receiveFrame(value.header(), seq, size, delay); }
+            {
+                Received value(sub,msg.value());
+                reply=receiveFrame(value.header(),seq,frame ? frame->payload.size() : capacity,frame ? frame->utc : 0,delay);
+            }
             transfer(link.ack[1], &reply, sizeof(reply), true);
         }
         return;
     }
 
-    std::vector<uint64_t> storage((sizeof(Header) + size + 7) / 8);
+    std::vector<uint64_t> storage((sizeof(Header) + capacity + 7) / 8);
     auto* packet = new(storage.data()) Header{};
     transfer(link.ack[1], &reply, sizeof(reply), true);
     for (uint64_t seq = 1; seq <= count; ++seq)
     {
+        const auto* frame=atSequence(source,seq);
+        const uint32_t size=frame ? frame->payload.size() : capacity;
+        const auto utc=frame ? frame->utc : 0;
         if (method == Method::Shm)
         {
             char signal = 0;
             transfer(link.data[0], &signal, 1, false);
             shared.expect(seq);
-            reply = receiveFrame(*shared.data(), seq, size, delay);
+            reply = receiveFrame(*shared.data(), seq, size, utc, delay);
         }
         else
         {
             transfer(link.data[0], packet, sizeof(Header) + size, false);
-            reply = receiveFrame(*packet, seq, size, delay);
+            reply = receiveFrame(*packet, seq, size, utc, delay);
         }
         transfer(link.ack[1], &reply, sizeof(reply), true);
     }
@@ -168,23 +180,34 @@ Method choose(const std::string& method)
 void benchmark(const std::string& label, const Options& args)
 {
     const auto method = choose(label);
-    auto size = static_cast<uint32_t>(args.number("bytes", 1048576, 64, MAX_BYTES));
-    std::vector<unsigned char> source;
-    if (!args.get("payload").empty())
+    auto capacity = static_cast<uint32_t>(args.number("bytes", 1048576, 64, MAX_BYTES));
+    const auto manifest=args.get("manifest");
+    const auto payloadFile=args.get("payload");
+    const auto stream=kind(args.get("stream","lidar"));
+    RecordedWorkload source;
+    ensure(manifest.empty() || payloadFile.empty(),"use one of --manifest and --payload");
+    if (!manifest.empty())
     {
-        std::ifstream file(args.get("payload"), std::ios::binary | std::ios::ate);
+        source=recordedWorkload(manifest,stream);
+        capacity=source.maxBytes;
+    }
+    else if (!payloadFile.empty())
+    {
+        std::ifstream file(payloadFile, std::ios::binary | std::ios::ate);
         const auto n = file.tellg();
         ensure(n >= 64 && n <= MAX_BYTES, "invalid real benchmark payload size");
-        source.resize(static_cast<size_t>(n));
+        RecordedFrame frame{0,0,std::vector<unsigned char>(static_cast<size_t>(n))};
         file.seekg(0);
-        ensure(static_cast<bool>(file.read(reinterpret_cast<char*>(source.data()), n)), "cannot load real benchmark payload");
-        size = static_cast<uint32_t>(n);
+        ensure(static_cast<bool>(file.read(reinterpret_cast<char*>(frame.payload.data()), n)), "cannot load real benchmark payload");
+        capacity=static_cast<uint32_t>(n);
+        frame.checksum=fingerprint(frame.payload.data(),capacity);
+        source.frames.push_back(std::move(frame));
     }
     const auto count = args.number("samples", 100, 2, 50000);
     const auto every = 1000000000 / args.number("hz", 100, 1, 50000);
     const auto delay = args.number("delay-ms", 0, 0, 4000) * 1000000;
     const auto session = "bench" + std::to_string(getpid());
-    Shared memory(method == Method::Shm, size);
+    Shared memory(method == Method::Shm, capacity);
     Links links(args.number("consumers", 2, 1, 12));
     for (auto& link : links.channels)
     {
@@ -207,7 +230,7 @@ void benchmark(const std::string& label, const Options& args)
                 drop(other.ack[0]); drop(other.data[1]);
                 if (&link != &other) { drop(other.ack[1]); drop(other.data[0]); }
             }
-            try { child(method, link, memory, session, size, count, delay); }
+            try { child(method,link,memory,session,capacity,source,count,delay); }
             catch (const std::exception& e) { std::cerr << e.what() << '\n'; _exit(1); }
             _exit(0);
         }
@@ -226,9 +249,9 @@ void benchmark(const std::string& label, const Options& args)
         Ack ready{};
         transfer(link.ack[0], &ready, sizeof(ready), false);
     }
-    std::vector<uint64_t> body((sizeof(Header) + size + 7) / 8);
+    std::vector<uint64_t> body((sizeof(Header) + capacity + 7) / 8);
     std::vector<uint64_t> timings;
-    uint64_t schedulesLate = 0;
+    uint64_t schedulesLate = 0, totalBytes=0, signature=14695981039346656037ULL;
     const auto start = ns() + 50000000;
     for (uint64_t seq = 1; seq <= count; ++seq)
     {
@@ -236,6 +259,9 @@ void benchmark(const std::string& label, const Options& args)
         waitUntil(target);
         ensure(running(), "interrupted");
         if (ns() > target + every) ++schedulesLate;
+        const auto* frame=atSequence(source,seq);
+        const auto size=frame ? static_cast<uint32_t>(frame->payload.size()) : capacity;
+        const auto utc=frame ? frame->utc : 0;
         std::unique_ptr<Loan> loan;
         Header* packet = nullptr;
         if (publisher)
@@ -248,11 +274,16 @@ void benchmark(const std::string& label, const Options& args)
             packet = new(method == Method::Shm ? static_cast<void*>(memory.data()) : body.data()) Header{};
         auto* payload = const_cast<unsigned char*>(bytes(*packet));
         const auto pattern = static_cast<int>(seq & 255U);
-        if (source.empty()) std::memset(payload, pattern, size);
-        else std::memcpy(payload, source.data(), size);
+        if (frame) std::memcpy(payload,frame->payload.data(),size);
+        else std::memset(payload,pattern,size);
         const auto expectedCrc = fingerprint(payload, size);
+        ensure(!frame || frame->checksum==expectedCrc,"recorded benchmark source CRC changed");
+        signature=(signature^expectedCrc)*1099511628211ULL;
+        signature=(signature^size)*1099511628211ULL;
+        signature=(signature^utc)*1099511628211ULL;
+        totalBytes+=size;
         const auto sent = ns();
-        *packet = {MAGIC, Kind::Stress, seq, 0, sent, size, 0};
+        *packet = {MAGIC, Kind::Stress, seq, utc, sent, size, 0};
         if (loan) loan->publish();
         else
         {
@@ -283,13 +314,16 @@ void benchmark(const std::string& label, const Options& args)
     }
     std::sort(timings.begin(), timings.end());
     auto p = [&](double percentile) { return timings[static_cast<size_t>(std::ceil(percentile * timings.size())) - 1]; };
-    std::cout << "{\"method\":\"" << label << "\",\"bytes\":" << size << ",\"samples\":" << count
+    const auto deliveredBytes=totalBytes*links.channels.size();
+    std::cout << "{\"method\":\"" << label << "\",\"bytes\":" << capacity << ",\"samples\":" << count
+              << ",\"recorded_frames\":" << source.frames.size() << ",\"delivered_bytes\":" << deliveredBytes
+              << ",\"payload_signature\":\"" << std::hex << signature << std::dec << '"'
               << ",\"consumers\":" << links.channels.size() << ",\"target_hz\":" << 1e9 / every
               << ",\"delay_ms\":" << delay / 1000000 << ",\"deliveries\":" << timings.size()
               << ",\"missed_schedule_slots\":" << schedulesLate
               << ",\"avg_ns\":" << std::accumulate(timings.begin(), timings.end(), 0.0) / timings.size()
               << ",\"p95_ns\":" << p(.95) << ",\"p99_ns\":" << p(.99) << ",\"max_ns\":" << timings.back()
-              << ",\"mib_s\":" << size * static_cast<double>(timings.size()) / (seconds * 1048576)
+              << ",\"mib_s\":" << static_cast<double>(deliveredBytes) / (seconds * 1048576)
               << "}\n";
 }
 }

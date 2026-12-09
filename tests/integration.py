@@ -2,6 +2,7 @@
 """Real process integration tests. A real dataset is optional in CI."""
 import argparse
 import json
+import math
 from pathlib import Path
 import subprocess
 import sys
@@ -39,13 +40,34 @@ def main():
             assert scene["observer_pid"] > 0 and processed == scene["streams"].keys()
             vision = scene["streams"]["vision"]["thumbnail"]
             assert len(bytes.fromhex(vision["gray_hex"])) == vision["w"]*vision["h"] > 0
-            assert scene["streams"]["cloud"]["points"]
+            cloud = scene["streams"]["cloud"]
+            assert cloud["points"] and cloud["height_grid"] and "obstacles" in cloud
             preset = args.manifest.parent/"source.json"
             if preset.is_file() and json.loads(preset.read_text()).get("dataset") == "MAN TruckScenes":
                 radar = scene["streams"]["radar_summary"]
                 assert radar["radial_velocity"] and any(abs(point[3]) > 0.4 for point in radar["points"])
-            assert len((replay/"scene-history.jsonl").read_text().splitlines()) > 1
+            snapshots = (replay/"scene-history.jsonl").read_text().splitlines()
+            assert len(snapshots) > 1
+            obstacles = [box for row in snapshots
+                         for box in json.loads(row)["streams"].get("cloud",{}).get("obstacles",[])]
+            assert all(math.isfinite(box["yaw"]) and min(box["l"],box["w"],box["h"])>0 for box in obstacles)
+            if preset.is_file() and json.loads(preset.read_text()).get("dataset") == "MAN TruckScenes":
+                assert obstacles
             assert (replay/"processes.tsv").exists() and (replay/"pool-history.tsv").stat().st_size>100
+            sustained=output/"continuous"
+            subprocess.run([sys.executable,str(ROOT/"tools/continuous.py"),"--bin",str(args.bin),
+                            "--roudi",args.roudi,"--manifest",str(args.manifest),"--output",str(sustained),
+                            "--rates","120","--readers","2","--queue","2","--slow-ms","55","--seconds","2"],
+                           check=True,timeout=45)
+            load=json_file(sustained)
+            assert load["status"]=="passed" and len(load["runs"])==4
+            for case in load["runs"]:
+                assert case["offered"]==case["published"]+case["schedule_misses"]+case["loan_failures"]
+                assert 1<=case["pool_peak"]<=case["pool_capacity"]
+                assert all(0<reader["received"]<=case["published"] for reader in case["readers"])
+                if case["delay_ms"]:
+                    fast,slow=case["readers"]
+                    assert slow["subscriber_drops"]>0 and fast["received"]>slow["received"]
         pool=output/"pool"
         subprocess.run(runner+["--scenario","pool","--output",str(pool)],check=True,timeout=30)
         assert json_file(pool)["loan_failures"]>=1 and json_file(pool)["pool_recoveries"]==1
@@ -84,10 +106,16 @@ def main():
         blocking=json_file(block)
         assert blocking["streams"]["slow/stress"]["missing_sequences"]==0
         bench=output/"compare"
-        subprocess.run([sys.executable,str(ROOT/"tools/bench.py"),"--bin",str(args.bin),"--roudi",args.roudi,
-                        "--output",str(bench),"--bytes","131072","--samples","20","--repeat","1"],check=True,timeout=40)
+        compare=[sys.executable,str(ROOT/"tools/bench.py"),"--bin",str(args.bin),"--roudi",args.roudi,
+                 "--output",str(bench),"--bytes","131072","--samples","20","--repeat","1"]
+        if args.manifest:
+            compare.extend(["--manifest",str(args.manifest),"--stream","lidar"])
+        subprocess.run(compare,check=True,timeout=40)
         records=json_file(bench)["runs"]
         assert len(records)==4 and all(row["deliveries"]==40 for row in records)
+        assert len({row["payload_signature"] for row in records})==1
+        if args.manifest:
+            assert all(row["recorded_frames"]>1 for row in records)
         print("DriveIPC integration passed:",output)
 
 

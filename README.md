@@ -19,16 +19,16 @@ tools/demo.sh --redis runs/redis
 tools/demo.sh --qt
 ```
 
-默认场景是 MAN TruckScenes mini 的城市转弯片段，时长约 19.5 秒。下载工具按字节范围读取官方 ZIP，传感器范围约 118 MiB，另有约 13 MiB 元数据。Qt 打开后点击「运行场景」，切换「订阅端 · SR」看处理结果。兼容 Boreas，可从数据场景菜单切换已准备的清单，或运行 `DRIVE_DATASET=boreas tools/demo.sh --qt`。已有 iceoryx 时可设置 `ICEORYX_PREFIX`，独立 Qt SDK 用 `DRIVE_EXTRA_PREFIX` 指定。 [从零学习与 Qt 手册](docs/LEARN.md) · [TruckScenes 官方数据](https://registry.opendata.aws/man-truckscenes/)
+默认场景是 MAN TruckScenes mini 的城市混合交通。Qt 的数据场景菜单还可下载和切换雪天城区、雨天高速。下载工具按字节范围读取官方 ZIP，常用场景约 20 秒。现行预设输入为前左相机、三路车顶 LiDAR、六路毫米波雷达以及原采样时间的底盘状态。相机及 LiDAR 约 10 Hz，雷达参考流约 20 Hz，底盘状态约 100 Hz。已有 iceoryx 时可设置 `ICEORYX_PREFIX`，独立 Qt SDK 用 `DRIVE_EXTRA_PREFIX` 指定。 [TruckScenes 官方数据](https://registry.opendata.aws/man-truckscenes/)
 
 ## 项目能力
 
-- **实车四路数据**。前左相机 JPEG、前上方激光雷达点云、前方左右两颗毫米波雷达的回波和相对径向速度，以及车辆位姿和速度。回放按各路采集时间调度。
-- **发布端与订阅端可视化**。发布端有原图、点云、雷达和轨迹。独立 SR 进程订阅边缘图、点云占用、区域雷达回波、定位和诊断码，Qt 支持回看记录。官方 3D 标注是可关闭的参考层。
+- **实车四路数据**。前左相机 JPEG、三路车顶激光雷达组合、六颗毫米波雷达的回波和相对径向速度，以及车辆位姿和速度。回放按各路采集时间调度。
+- **发布端与订阅端可视化**。发布端有原图、点云、雷达和轨迹。独立 SR 进程订阅边缘图、点云、雷达回波、定位和诊断码。Qt 提供可旋转缩放的 3D SR、二维俯视和原始数据。青色轮廓来自点云占用格的高度聚类，实体车辆、行人和两轮车可用官方 3D 标注作为参考层。
 - **内核与中间件实测**。通信拓扑、共享内存和系统资源各自提供易读视图及原始记录。以主题、序号、共享段 ID 和相对偏移核对多个进程消费同一 Chunk。
 - **拥塞和恢复**：合成压力工具、多发布者、慢消费者、动态加入退出、SIGKILL 和重新订阅、内存池申请失败与释放后恢复。
-- **四种 IPC 基准**：Pipe、Unix socket stream、POSIX shm、iceoryx。统一消息和消费者逻辑，导出逐次实际测量，支持指定真实文件作为对照载荷。
-- **原生 Qt 6 与 Redis**。在性能页配置实验与异常测试，从 Redis 读取历史并恢复参数。
+- **IPC 对照与持续负载**。四种传输用同一实录帧序列做 ACK 对照，输出 P95、P99、吞吐和序列指纹。持续负载用连续实录 LiDAR 帧比较 POSIX shm 和 iceoryx 的订阅时延、丢帧和 Chunk 占用，可限定 CPU 核数和数据池大小。
+- **原生 Qt 6 与 Redis**。在性能页配置实验与异常测试，从 Redis 读取历史并恢复参数，可查看独立的 Redis 服务日志和各运行进程日志。
 
 ```mermaid
 flowchart LR
@@ -56,4 +56,4 @@ flowchart LR
 - [简历与面试](docs/INTERVIEW.md)
 - [项目许可](LICENSE)及[第三方声明](THIRD_PARTY.md)
 
-该工程用单台 PC 演示域控制器的同机通信。离线决策主题只输出诊断码。代码采用 MIT 许可，TruckScenes 数据采用 CC BY-NC-SA 4.0，Boreas 数据采用 CC BY 4.0。下载数据和录制文件保存在本地。 [TruckScenes 官方数据与许可](https://registry.opendata.aws/man-truckscenes/) · [Boreas 官方数据与许可](https://registry.opendata.aws/boreas/)
+该工程用单台 PC 演示域控制器的同机通信。离线决策主题只输出诊断码。代码采用 MIT 许可，TruckScenes 数据采用 CC BY-NC-SA 4.0。下载数据和录制文件保存在本地。 [TruckScenes 官方数据与许可](https://registry.opendata.aws/man-truckscenes/)

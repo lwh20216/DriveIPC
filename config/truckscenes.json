@@ -1,0 +1,8 @@
+{
+  "default": "city-mixed",
+  "scenes": [
+    {"id":"city-mixed","label":"城市混合交通","scene":"scene-a6a87db5125846bda72ccfc9931ee153-11"},
+    {"id":"city-snow","label":"雪天城区","scene":"scene-b13542304b244af585a646082c57a079-1"},
+    {"id":"highway-rain","label":"雨天高速","scene":"scene-b201f6e737e34c2d87830fc1e2911516-6"}
+  ]
+}

@@ -2,10 +2,13 @@
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 build=${DRIVE_BUILD:-"$root/build"}
-dataset=${DRIVE_DATASET:-truckscenes}
-case "$dataset" in truckscenes|boreas) ;; *) printf '%s\n' 'DRIVE_DATASET must be truckscenes or boreas' >&2; exit 2 ;; esac
-manifest="$root/data/$dataset/manifest.tsv"
-if [ ! -s "$manifest" ]; then python3 "$root/tools/$dataset.py" "$root/data/$dataset"; fi
+scene=${DRIVE_SCENE:-city-mixed}
+case "$scene" in
+    city-mixed|city-snow|highway-rain) ;;
+    *) printf '%s\n' 'DRIVE_SCENE must be city-mixed, city-snow or highway-rain' >&2; exit 2 ;;
+esac
+manifest="$root/data/truckscenes/$scene/manifest.tsv"
+if [ ! -s "$manifest" ]; then python3 "$root/tools/truckscenes.py" "$root/data/truckscenes/$scene" --preset "$scene"; fi
 export ROUDI=${ROUDI:-"${ICEORYX_PREFIX:-$root/build-deps/prefix}/bin/iox-roudi"}
 if [ "${1:-}" = "--qt" ]; then
     shift

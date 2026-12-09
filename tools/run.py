@@ -57,6 +57,16 @@ def read(path):
     return path.read_text(errors="replace") if path.exists() else ""
 
 
+def restrict_cpus(count):
+    available=sorted(os.sched_getaffinity(0))
+    if not 0<=count<=len(available):
+        raise ValueError(f"cpu-cores must be between 0 and {len(available)}")
+    if count:
+        available=available[:count]
+        os.sched_setaffinity(0,available)
+    return available
+
+
 def redis_store(state, result=None):
     state.mkdir(parents=True, exist_ok=True)
     with (state / "lock").open("a+b") as guard:
@@ -67,7 +77,9 @@ def redis_store(state, result=None):
             cli = shutil.which("redis-cli")
             if not redis or not cli:
                 raise RuntimeError("redis-server and redis-cli must be on PATH")
-            with (state / "redis.log").open("w") as log:
+            logfile=state/"redis.log"
+            with logfile.open("ab") as log:
+                start=log.tell()
                 process = subprocess.Popen([redis, "--port", "0", "--unixsocket", addr, "--unixsocketperm", "700",
                     "--dir", str(state.resolve()), "--appendonly", "yes", "--appendfsync", "always",
                     "--save", "", "--daemonize", "no"], stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
@@ -75,7 +87,9 @@ def redis_store(state, result=None):
                 def ready():
                     if process.poll() is not None:
                         raise RuntimeError("Redis exited; see " + str(state / "redis.log"))
-                    return "Ready to accept connections" in read(state / "redis.log")
+                    with logfile.open("rb") as current:
+                        current.seek(start)
+                        return b"Ready to accept connections" in current.read()
                 wait_for(ready, 10, "Redis startup timed out", require_running=False)
                 command = [cli, "-s", addr, "--json"]
                 if result is not None:
@@ -279,9 +293,9 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bin", type=Path, default=ROOT / "build")
     p.add_argument("--roudi", default=os.getenv("ROUDI", shutil.which("iox-roudi") or "iox-roudi"))
-    default_manifest = ROOT / "data/truckscenes/manifest.tsv"
+    default_manifest = ROOT / "data/truckscenes/city-mixed/manifest.tsv"
     if not default_manifest.is_file():
-        default_manifest = ROOT / "data/boreas/manifest.tsv"
+        default_manifest = ROOT / "data/truckscenes/manifest.tsv"
     p.add_argument("--manifest", type=Path, default=default_manifest)
     p.add_argument("--output", type=Path)
     p.add_argument("--control", type=Path)

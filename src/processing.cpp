@@ -75,37 +75,47 @@ Processed cloudResult(const Header& h)
     if (h.bytes % stride)
         throw std::runtime_error("point layout requires six float32 fields per row");
     uint64_t inSector = 0;
-    auto nearest = std::numeric_limits<double>::infinity();
-    constexpr size_t width = 80;
-    constexpr size_t height = 60;
-    std::array<uint16_t,width*height> grid{};
+    struct Sector { uint32_t hits=0; float nearest=FRONT_LIMIT_M; };
+    std::array<Sector,FRONT_LIMIT_M-FRONT_START_M> front{};
+    struct Cell { uint16_t hits=0, elevated=0; float top=0; };
+    std::array<Cell,GRID_FORWARD*GRID_LATERAL> grid{};
     for (uint32_t i=0; i<h.bytes; i+=stride)
     {
         const auto point = at<Point>(h,i);
         const auto x=point[0], y=point[1], z=point[2];
-        if (x > 1 && x < 60 && std::abs(y) < 1.8f && z > -1.25f && z < 1.9f)
+        if (x>=FRONT_START_M && x<FRONT_LIMIT_M && std::abs(y)<FRONT_HALF_WIDTH_M && z>=0.35f && z<3.4f)
         {
             ++inSector;
-            nearest = std::min(nearest,double(x));
+            auto& bin=front[static_cast<size_t>(x-FRONT_START_M)];
+            bin.nearest=std::min(bin.nearest,x);
+            ++bin.hits;
         }
-        if (!inside(x,y,z) || y >= 30 || z < -0.40f || z >= 2.6f)
+        if (!inside(x,y,z) || y >= GRID_HALF_WIDTH || z < -0.40f || z >= 4.2f)
             continue;
-        auto& hits = grid[static_cast<size_t>(x+12)*height+static_cast<size_t>(y+30)];
-        if (hits < std::numeric_limits<uint16_t>::max()) ++hits;
+        auto& cell = grid[static_cast<size_t>(x+GRID_BACK)*GRID_LATERAL+static_cast<size_t>(y+GRID_HALF_WIDTH)];
+        if (cell.hits < std::numeric_limits<uint16_t>::max()) ++cell.hits;
+        if (z>=0.30f)
+        {
+            if (cell.elevated < std::numeric_limits<uint16_t>::max()) ++cell.elevated;
+            cell.top=std::max(cell.top,z);
+        }
     }
     Processed result;
     size_t occupied = 0;
-    for (size_t x=0; x<width; ++x)
-        for (size_t y=0; y<height; ++y)
+    for (int x=0; x<GRID_FORWARD; ++x)
+        for (int y=0; y<GRID_LATERAL; ++y)
         {
-            const auto hits = grid[x*height+y];
-            if (hits < 3)
+            const auto& cell = grid[x*GRID_LATERAL+y];
+            if (cell.hits < 3)
                 continue;
             ++occupied;
-            const SpatialPoint item{static_cast<float>(x)-11.5f,static_cast<float>(y)-29.5f,0,float(hits)};
+            const SpatialPoint item{x-GRID_BACK+0.5f,y-GRID_HALF_WIDTH+0.5f,
+                                    cell.elevated>=3 ? cell.top : 0.0f,float(cell.hits)};
             append(result.detail,&item,sizeof(item));
         }
-    result.summary = {inSector, std::isfinite(nearest) ? nearest : -1, double(h.bytes/stride), double(occupied)};
+    const auto closest=std::find_if(front.begin(),front.end(),[](const Sector& bin){return bin.hits>=4;});
+    result.summary = {inSector, closest!=front.end() ? closest->nearest : -1, double(h.bytes/stride), double(occupied)};
+    result.format = CLOUD_HEIGHT_MAGIC;
     return result;
 }
 

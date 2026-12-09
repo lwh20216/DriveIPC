@@ -2,7 +2,7 @@
 
 **DriveIPC · 基于 iceoryx 的智能驾驶域控制器通信实验**
 
-- 用 Linux C++14 构建多进程发布订阅链路，接入 Boreas 实采 5MP 相机、128 线雷达、毫米波雷达及 Applanix 后处理状态，完成同步回放、跨进程处理、离线决策演示与 CRC 录制。
+- 用 Linux C++14 构建多进程发布订阅链路，接入 MAN TruckScenes 实采相机、三路车顶 LiDAR、六路 4D 毫米波雷达和约 100 Hz 底盘状态，完成同步回放、跨进程处理、离线决策演示与 CRC 录制。
 - 通过共享段及相对偏移证明多个消费者共享 Chunk；接入 RouDi 内省和 Linux /proc，复现背压、丢样、进程崩溃、贷款失败和资源恢复。
 - 编写 Pipe、UDS、POSIX shm 与 iceoryx 的对照框架，采集平均/P95/P99 与吞吐；开发原生 Qt 操作台并以 Redis 持久化配置、结果与历史。
 

@@ -17,10 +17,13 @@ import zlib
 ARCHIVE = "https://man-truckscenes.s3.eu-central-1.amazonaws.com/release/mini/"
 METADATA = ARCHIVE + "man-truckscenes_metadata_v1.2-mini.zip"
 SENSORS = ARCHIVE + "man-truckscenes_sensordata_v1.2-mini.zip"
-SCENE = "scene-fb64d203d417452f830ca73efed80c41-11"
+
 CAMERA = "CAMERA_LEFT_FRONT"
 LIDAR = "LIDAR_TOP_FRONT"
-RADARS = ("RADAR_RIGHT_FRONT", "RADAR_LEFT_FRONT")
+RADARS = ("RADAR_RIGHT_FRONT", "RADAR_LEFT_FRONT", "RADAR_RIGHT_SIDE", "RADAR_LEFT_SIDE",
+          "RADAR_RIGHT_BACK", "RADAR_LEFT_BACK")
+LIDARS = (LIDAR, "LIDAR_TOP_LEFT", "LIDAR_TOP_RIGHT")
+PRESETS = Path(__file__).resolve().parents[1]/"config/truckscenes.json"
 RADAR_MAGIC = b"DCR1"
 MAX_MEMBER = 16 * 1024 * 1024
 
@@ -160,11 +163,27 @@ def indexed(rows):
     return {row["token"]: row for row in rows}
 
 
-def metadata():
-    with zipfile.ZipFile(io.BytesIO(fetch(METADATA))) as archive:
-        return {name: table(archive, name) for name in ("scene", "sample", "sample_annotation",
-                 "sensor", "calibrated_sensor", "sample_data", "ego_pose", "ego_motion_chassis",
-                 "instance", "category")}
+def metadata(cache):
+    names = ("scene", "sample", "sample_annotation", "sensor", "calibrated_sensor", "sample_data",
+             "ego_pose", "ego_motion_chassis", "instance", "category")
+    if cache.is_file():
+        try:
+            with zipfile.ZipFile(cache) as archive:
+                return {name:table(archive,name) for name in names}
+        except (zipfile.BadZipFile, UnicodeError, ValueError, StopIteration):
+            pass
+    contents = fetch(METADATA)
+    with zipfile.ZipFile(io.BytesIO(contents)) as archive:
+        tables = {name:table(archive,name) for name in names}
+    with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as staged:
+        pending = Path(staged.name)
+        try:
+            staged.write(contents)
+            staged.close()
+            pending.replace(cache)
+        finally:
+            pending.unlink(missing_ok=True)
+    return tables
 
 
 def rotate(q, point):
@@ -275,11 +294,19 @@ def parse_pcd(data, requested):
     return n,result
 
 
-def lidar_frame(data, sensor):
+def lidar_frame(data, sensor, pose, reference):
     n, fields = parse_pcd(data, {"x","y","z","intensity"})
     out = bytearray(n*24)
     pack = struct.Struct("<6f").pack_into
     r,t = rotation(sensor["rotation"]),sensor["translation"]
+    world = rotation(pose["rotation"])
+    ego = rotation(inverse(reference["rotation"]))
+    delta = [a-b for a,b in zip(pose["translation"],reference["translation"])]
+    if pose["token"] != reference["token"]:
+        origin = (0,0,0)
+        axes = [transform(ego,origin,*transform(world,origin,*axis)) for axis in zip(*r)]
+        r = tuple(zip(*axes))
+        t = transform(ego,origin,*transform(world,delta,*t))
     for i, (x,y,z,level) in enumerate(zip(*(fields[name] for name in ("x","y","z","intensity")))):
         a,b,c = transform(r,t,x,y,z)
         pack(out,i*24,a,b,c,level,0.0,0.0)
@@ -312,8 +339,57 @@ def dump(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":"))+"\n")
 
 
-def prepare(output, name, seconds, workers):
-    tab = metadata()
+def write_annotations(output, tab, keyframes, origin):
+    frames = {round(frame["timestamp"]):[] for frame in keyframes}
+    targets = indexed(tab["instance"])
+    categories = indexed(tab["category"])
+    by_id = indexed(keyframes)
+    for item in tab["sample_annotation"]:
+        sample = by_id.get(item["sample_token"])
+        if not sample:
+            continue
+        track = item["instance_token"]
+        category = categories[targets[track]["category_token"]]["name"]
+        if not category.startswith(("vehicle.","human.pedestrian","pedestrian")):
+            continue
+        x,y,z = (value-base for value,base in zip(item["translation"],origin))
+        width,length,height = item["size"]
+        frames[round(sample["timestamp"])].append({"id":track,"x":x,"y":y,"z":z,
+            "w":width,"l":length,"h":height,"yaw":yaw(item["rotation"]),"class":category})
+    pending = output/"annotations.json.partial"
+    dump(pending, {"origin":"MAN TruckScenes official annotations", "schema":2,
+                   "frames":[{"utc_us":time,"boxes":boxes} for time,boxes in sorted(frames.items())]})
+    pending.replace(output/"annotations.json")
+    return len(frames)
+
+
+def refresh_annotations(output):
+    info = json.loads((output/"source.json").read_text())
+    if info.get("dataset") != "MAN TruckScenes":
+        raise ValueError("annotations refresh requires a prepared TruckScenes scene")
+    tab = metadata(output.parent/".man-truckscenes-metadata-v1.2-mini.zip")
+    scene = next(row for row in tab["scene"] if row["name"] == info["sequence"])
+    samples = sorted((row for row in tab["sample"] if row["scene_token"] == scene["token"]),
+                     key=lambda row:row["timestamp"])
+    # Keep the same origin as the exported poses and the same time range as the manifest.
+    end = max(int(row.split("\t",1)[0]) for row in (output/"manifest.tsv").read_text().splitlines())
+    poses = indexed(tab["ego_pose"])
+    origin = poses[samples[0]["ego_pose_token"]]["translation"]
+    count = write_annotations(output,tab,[row for row in samples if round(row["timestamp"])<=end],origin)
+    print(f"Updated {count} authentic 3D annotation frames in {output}",flush=True)
+
+
+def nearest(rows, times, stamp, tolerance):
+    index = bisect_left(times, stamp)
+    near = min(rows[max(0,index-1):index+1], key=lambda row:abs(row["timestamp"]-stamp))
+    return near if abs(near["timestamp"]-stamp) <= tolerance else None
+
+
+def prepare(output, name, seconds, workers, label=None):
+    if output.exists():
+        raise FileExistsError(f"Choose a fresh output directory: {output}")
+    output.parent.mkdir(parents=True, exist_ok=True)
+    tab = metadata(output.parent/".man-truckscenes-metadata-v1.2-mini.zip")
     scene = next((row for row in tab["scene"] if row["name"] == name or row["token"] == name), None)
     if not scene:
         raise ValueError(f"Unknown mini scene: {name}")
@@ -325,7 +401,7 @@ def prepare(output, name, seconds, workers):
     sensor, cal = indexed(tab["sensor"]), indexed(tab["calibrated_sensor"])
     poses = indexed(tab["ego_pose"])
     motion = indexed(tab["ego_motion_chassis"])
-    selected = {channel:[] for channel in (CAMERA,LIDAR,*RADARS)}
+    selected = {channel:[] for channel in (CAMERA,*LIDARS,*RADARS)}
     for row in tab["sample_data"]:
         if row["sample_token"] not in ids or not origin <= row["timestamp"] < end:
             continue
@@ -337,9 +413,6 @@ def prepare(output, name, seconds, workers):
             raise ValueError(f"Missing selected channel {channel}")
         rows.sort(key=lambda row:row["timestamp"])
     print(f"Selected {scene['name']}: " + ", ".join(f"{key} {len(rows)}" for key,rows in selected.items()), flush=True)
-    if output.exists():
-        raise FileExistsError(f"Choose a fresh output directory: {output}")
-    output.parent.mkdir(parents=True, exist_ok=True)
     size, catalog = member_index()
     lookup = {row["filename"]:row for group in selected.values() for row in group}
     groups = list(member_batches(catalog,lookup))
@@ -352,7 +425,7 @@ def prepare(output, name, seconds, workers):
         root_pose = poses[keyframes[0]["ego_pose_token"]]
         start_translation = root_pose["translation"]
         manifest = []
-        saved_radars = {}
+        raw = {}
         done = 0
         # Keep only a bounded number of HTTP batches in memory.
         with ThreadPoolExecutor(max_workers=workers) as work:
@@ -369,72 +442,71 @@ def prepare(output, name, seconds, workers):
                                 raise ValueError("Expected original JPEG")
                             (root/dst).write_bytes(data)
                             manifest.append((stamp,"camera",dst))
-                        elif channel == LIDAR:
-                            dst = f"lidar/{stamp}.bin"
-                            (root/dst).write_bytes(lidar_frame(data,calibration))
-                            manifest.append((stamp,"lidar",dst))
                         else:
-                            saved_radars[key] = data
+                            raw[key] = data
                         done += 1
-                        if done % 40 == 0 or done == len(lookup):
+                        if done % 80 == 0 or done == len(lookup):
                             print(f"Prepared source members {done}/{len(lookup)}", flush=True)
-        left_rows = selected[RADARS[1]]
-        left_times = [row["timestamp"] for row in left_rows]
-        radar_pairs = 0
-        for row in selected[RADARS[0]]:
-            stamp = round(row["timestamp"])
-            near = bisect_left(left_times,stamp)
-            candidates = left_rows[max(0,near-1):near+1]
-            other = min(candidates, key=lambda x:abs(x["timestamp"]-stamp))
-            rows = (row,other) if abs(other["timestamp"]-stamp) <= 40000 else (row,)
-            radar_pairs += len(rows)==2
-            pose = poses[row["ego_pose_token"]]
-            body = b"".join(radar_frame(saved_radars[x["filename"]],cal[x["calibrated_sensor_token"]],
-                                       poses[x["ego_pose_token"]],pose) for x in rows)
-            dst = f"radar/{stamp}.bin"
-            (root/dst).write_bytes(RADAR_MAGIC+struct.pack("<I",len(body)//32)+body)
-            manifest.append((stamp,"radar",dst))
 
-        # Use the published vehicle-state records paired with front LiDAR sweeps.
+        timestamps = {channel:[row["timestamp"] for row in selected[channel]] for channel in (*LIDARS,*RADARS)}
+        matching = {}
+        for kind,channels,tolerance,convert in (("lidar",LIDARS,35000,lidar_frame),("radar",RADARS,30000,radar_frame)):
+            total = {channel:0 for channel in channels}
+            for row in selected[channels[0]]:
+                stamp = round(row["timestamp"])
+                reference = poses[row["ego_pose_token"]]
+                bundle = bytearray()
+                for channel in channels:
+                    near = row if channel == channels[0] else nearest(selected[channel],timestamps[channel],stamp,tolerance)
+                    if near is None:
+                        continue
+                    total[channel] += 1
+                    bundle.extend(convert(raw[near["filename"]],cal[near["calibrated_sensor_token"]],
+                                          poses[near["ego_pose_token"]],reference))
+                payload = RADAR_MAGIC+struct.pack("<I",len(bundle)//32)+bundle if kind=="radar" else bundle
+                dst = f"{kind}/{stamp}.bin"
+                (root/dst).write_bytes(payload)
+                manifest.append((stamp,kind,dst))
+            if not all(total.values()):
+                raise ValueError(f"{kind} channels could not be time-aligned: {total}")
+            matching[kind] = total
+            for channel in channels:
+                for row in selected[channel]:
+                    del raw[row["filename"]]
+
+        # Use the published ~100 Hz chassis records, aligned to nearby official ego poses.
+        state_rows = sorted((item for item in motion.values() if origin <= item["timestamp"] < end),
+                            key=lambda item:item["timestamp"])
+        pose_rows = sorted((item for item in poses.values() if origin-12000 <= item["timestamp"] <= end+12000),
+                           key=lambda item:item["timestamp"])
+        pose_times = [item["timestamp"] for item in pose_rows]
         state_times = set()
-        for row in selected[LIDAR]:
-            pose = poses[row["ego_pose_token"]]
-            state = motion[row["ego_motion_chassis_token"]]
-            stamp = round(pose["timestamp"])
+        for state in state_rows:
+            stamp = round(state["timestamp"])
+            pose = nearest(pose_rows,pose_times,stamp,12000)
+            if pose is None or stamp in state_times:
+                continue
             p = [a-b for a,b in zip(pose["translation"],start_translation)]
             speed = math.sqrt(sum(state[key]**2 for key in ("vx","vy","vz")))
-            if stamp not in state_times:
-                dst = f"state/{stamp}.bin"
-                (root/dst).write_bytes(struct.pack("<5d",*p,speed,yaw(pose["rotation"])))
-                manifest.append((stamp,"state",dst))
-                state_times.add(stamp)
-        annotations, targets = {}, indexed(tab["instance"])
-        categories = indexed(tab["category"])
-        key_by_id = indexed(keyframes)
-        for item in tab["sample_annotation"]:
-            sample = key_by_id.get(item["sample_token"])
-            if not sample:
-                continue
-            category = categories[targets[item["instance_token"]]["category_token"]]["name"]
-            if not category.startswith(("vehicle.","human.pedestrian", "pedestrian")):
-                continue
-            p = [x-y for x,y in zip(item["translation"],start_translation)]
-            size = item["size"]
-            annotations.setdefault(round(sample["timestamp"]), []).append(
-                {"x":p[0],"y":p[1],"w":size[0],"l":size[1],"yaw":yaw(item["rotation"]),"class":category})
-        dump(root/"annotations.json", {"origin":"MAN TruckScenes official annotations",
-                                       "frames":[{"utc_us":stamp,"boxes":boxes} for stamp,boxes in sorted(annotations.items())]})
+            dst = f"state/{stamp}.bin"
+            (root/dst).write_bytes(struct.pack("<5d",*p,speed,yaw(pose["rotation"])))
+            manifest.append((stamp,"state",dst))
+            state_times.add(stamp)
+        annotations = write_annotations(root,tab,keyframes,start_translation)
         turns = [yaw(poses[row["ego_pose_token"]]["rotation"]) for row in keyframes]
         turn = sum(abs(math.remainder(b-a,2*math.pi)) for a,b in zip(turns,turns[1:]))
         counts = {kind:sum(row[1]==kind for row in manifest) for kind in ("camera","lidar","radar","state")}
-        info = {"dataset":"MAN TruckScenes","version":"v1.2-mini","sequence":scene["name"],
+        by_kind = {kind:sorted(stamp for stamp,stream,_ in manifest if stream==kind) for kind in counts}
+        rates = {kind:round((len(t)-1)*1e6/(t[-1]-t[0]),3) for kind,t in by_kind.items() if len(t)>1}
+        info = {"label":label or scene["name"],"rates_hz":rates,"dataset":"MAN TruckScenes","version":"v1.2-mini","sequence":scene["name"],
                 "description":scene["description"],"license":"CC BY-NC-SA 4.0","source":ARCHIVE,
-                "camera_channel":CAMERA,"lidar_channel":LIDAR,"radar_channels":list(RADARS),
-                "radar_pairs_within_40_ms":radar_pairs,"state":"official ego pose and chassis velocity; local ENU origin",
+                "camera_channel":CAMERA,"lidar_channels":list(LIDARS),"radar_channels":list(RADARS),
+                "paired_frames_by_channel":matching,
+                "state":"native chassis time; nearest official ego pose within 12 ms; local ENU origin",
                 "point_frame":"ego x forward, y left, z up","lidar_fields":"calibrated XYZ and intensity",
                 "radar_velocity":"signed uncorrected relative radial speed (m/s)",
                 "counts":counts,"duration_s":(max(row[0] for row in manifest)-min(row[0] for row in manifest))/1e6,
-                "absolute_yaw_change_deg":math.degrees(turn),"annotations_keyframes":len(annotations)}
+                "absolute_yaw_change_deg":math.degrees(turn),"annotations_keyframes":annotations}
         dump(root/"source.json",info)
         (root/"manifest.tsv").write_text("".join(f"{stamp}\t{kind}\t{file}\n" for stamp,kind,file in sorted(manifest)))
         root.rename(output)
@@ -444,10 +516,19 @@ def prepare(output, name, seconds, workers):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
-    parser.add_argument("--scene", default=SCENE)
+    choice = parser.add_mutually_exclusive_group()
+    choice.add_argument("--scene")
+    choice.add_argument("--preset", choices=[item["id"] for item in json.loads(PRESETS.read_text())["scenes"]])
+    choice.add_argument("--refresh-annotations",action="store_true",help="add 3D dimensions to existing local annotations")
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--workers", type=int, default=12)
     args = parser.parse_args()
     if not 1 <= args.seconds <= 20 or not 1 <= args.workers <= 16:
         parser.error("seconds must be 1–20 and workers 1–16")
-    prepare(args.output, args.scene, args.seconds, args.workers)
+    if args.refresh_annotations:
+        refresh_annotations(args.output)
+        raise SystemExit(0)
+    presets = json.loads(PRESETS.read_text())
+    selection = next((item for item in presets["scenes"] if item["id"] == (args.preset or presets["default"])),None)
+    prepare(args.output,args.scene or selection["scene"],args.seconds,args.workers,
+            selection["label"] if not args.scene else None)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Run identical paced benchmarks for four Linux transports."""
 import argparse
+import csv
 import fcntl
 import json
 import os
@@ -9,7 +10,7 @@ import random
 import signal
 import subprocess
 import tempfile
-from run import ROOT, finish, read, redis_store, stop, timestamp, wait_for
+from run import ROOT, atomic, finish, read, redis_store, restrict_cpus, stop, timestamp, wait_for
 import run
 
 
@@ -25,10 +26,20 @@ def main():
     p.add_argument("--consumers", type=int, default=2)
     p.add_argument("--delay-ms", type=int, default=0)
     p.add_argument("--repeat", type=int, default=2)
-    p.add_argument("--payload", type=Path)
+    inputs=p.add_mutually_exclusive_group()
+    inputs.add_argument("--payload", type=Path)
+    inputs.add_argument("--manifest", type=Path, help="benchmark the same recorded sequence on all four transports")
+    p.add_argument("--stream",choices=("camera","lidar","radar","state"),default="lidar")
+    p.add_argument("--cpu-cores",type=int,default=0,help="restrict the experiment and RouDi to N allowed CPUs")
     a = p.parse_args()
     if not 1 <= a.repeat <= 20:
         p.error("repeat must be 1–20")
+    try:
+        cpus=restrict_cpus(a.cpu_cores)
+    except (OSError,ValueError) as error:
+        p.error(str(error))
+    if a.manifest:
+        a.manifest=a.manifest.resolve()
     out = (a.output or ROOT / "runs" / ("bench-" + timestamp())).resolve()
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
@@ -37,6 +48,7 @@ def main():
     signal.signal(signal.SIGINT, stop)
     results = []
     result = {"id": out.name, "scenario": "bench", "directory": str(out), "runs": results,
+              "status":"running", "cpu_affinity":cpus,
               "config": {key: str(value) if isinstance(value, Path) else value for key, value in vars(a).items()}}
     rng = random.Random(18)
     methods = ["pipe", "uds", "shm", "iceoryx"]
@@ -63,6 +75,8 @@ def main():
                                 "--consumers", str(a.consumers), "--delay-ms", str(a.delay_ms)]
                         if a.payload:
                             args.extend(["--payload", str(a.payload.resolve())])
+                        if a.manifest:
+                            args.extend(["--manifest",str(a.manifest),"--stream",a.stream])
                         print(f"Running {rep+1}/{a.repeat}: {method}", flush=True)
                         with log.open("w") as file:
                             process = subprocess.Popen(args, stdout=file, stderr=subprocess.STDOUT,
@@ -74,14 +88,22 @@ def main():
                         if process.returncode != 0:
                             raise RuntimeError(f"{method} failed; see {log}")
                         record = json.loads(next(line for line in read(log).splitlines() if line.startswith('{"method"')))
+                        if results and any(record[k]!=results[0][k] for k in ("payload_signature","delivered_bytes")):
+                            raise RuntimeError("benchmark transports did not process the same payload sequence")
                         record["repeat"] = rep + 1
                         results.append(record)
+                        atomic(out/"result.json",json.dumps(result,indent=2)+"\n")
             finally:
                 finish(roudi)
             result["status"] = "passed"
         except (RuntimeError, OSError, ValueError, StopIteration) as exc:
             result.update(status="failed" if run.RUN else "stopped", detail=str(exc))
-    (out / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    atomic(out/"result.json",json.dumps(result,indent=2)+"\n")
+    if results:
+        with (out/"comparison.csv").open("w",newline="") as output:
+            csv_writer=csv.DictWriter(output,fieldnames=list(results[0]))
+            csv_writer.writeheader()
+            csv_writer.writerows(results)
     if a.redis:
         redis_store(a.redis, result)
     print(json.dumps(result), flush=True)

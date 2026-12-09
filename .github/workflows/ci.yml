@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       real_data:
-        description: Download and verify the MAN TruckScenes mini scene (~131 MiB)
+        description: Download and verify the MAN TruckScenes urban preset (~285 MiB)
         type: boolean
         default: false
 permissions:
@@ -25,5 +25,5 @@ jobs:
       - name: Verify real dataset capture
         if: ${{ github.event_name == 'workflow_dispatch' && inputs.real_data }}
         run: |
-          python3 tools/truckscenes.py data/truckscenes
-          python3 tests/integration.py --bin build --roudi "$PWD/build-deps/prefix/bin/iox-roudi" --manifest "$PWD/data/truckscenes/manifest.tsv"
+          python3 tools/truckscenes.py data/truckscenes/city-mixed --preset city-mixed
+          python3 tests/integration.py --bin build --roudi "$PWD/build-deps/prefix/bin/iox-roudi" --manifest "$PWD/data/truckscenes/city-mixed/manifest.tsv"

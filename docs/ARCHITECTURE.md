@@ -7,13 +7,13 @@
 | 实采数据 | Wire 结构 | 当前业务处理 |
 | --- | --- | --- |
 | TruckScenes 前左相机 1980×943 | 官方 JPEG 字节 | libjpeg 灰度解码，计算平均亮度、抽样边缘数量和边缘预览 |
-| TruckScenes 前上方 LiDAR | 六个 float32 字段，前四个是车体坐标 x/y/z 与强度，后两个保留 | 区域过滤、最近前向点、1 m 平面占用格 |
-| TruckScenes 车头左右雷达 | `DCR1`、`uint32` 点数，逐点存储 `x y z vx vy vz rcs radial`，字段为 float32 | 车体区域回波过滤，输出位置和相对径向速度 |
+| TruckScenes 三路车顶 LiDAR | 六个 float32 字段，前四个是车体坐标 x/y/z 与强度，后两个保留 | 区域过滤、最近前向点、1 m 平面占用格 |
+| TruckScenes 六路雷达 | `DCR1`、`uint32` 点数，逐点存储 `x y z vx vy vz rcs radial`，字段为 float32 | 车体区域回波过滤，输出位置和相对径向速度 |
 | TruckScenes 车辆位姿和底盘速度 | 5 个小端 double（`x y z speed yaw`） | 短时间运动预测与位置加权，雷达摘要只参与时间新鲜度标记 |
 
-离线规则根据视觉、点云和定位消息的 UTC 时间差与前向点位置输出 0/1/2 诊断码。定位用车辆状态的量测和速度做平滑，雷达摘要只提供新鲜度信息。`scene` 订阅这五路结果，在释放 iceoryx 样本前复制处理后的少量预览数据，落盘为 `scene.json` 和 `scene-history.jsonl`。Qt 将雷达和占用格投影为 BEV，另外以虚框叠加按时间匹配的官方 3D 标注。虚框由数据集标注文件提供。 [TruckScenes 官方数据结构](https://github.com/TUMFTM/truckscenes-devkit/blob/main/docs/schema_truckscenes.md)
+离线规则根据视觉、点云和定位消息的 UTC 时间差与前向点位置输出 0/1/2 诊断码。定位用车辆状态的量测和速度做平滑，雷达摘要只提供新鲜度信息。`scene` 订阅这五路结果，在释放 iceoryx 样本前复制处理后的少量预览数据，落盘为 `scene.json` 和 `scene-history.jsonl`。`scene` 读到点云高度格后把相连的高格拟合成近似目标体积，在归还输入 Chunk 后生成 Qt 快照。Qt 将点云和雷达校正到同一参考位姿再投影。带车辆、行人和两轮车外形的参考模型使用官方标注的类别、尺寸和姿态。前向诊断取车前 6–60 m 且离地至少 0.35 m 的点，按 1 m 区间要求至少四个点。6 m 下界来自当前 TruckScenes 回放的自车近场回波分布。诊断窗口和 3D 视野中的参考区域共用同一组参数。 [TruckScenes 官方数据结构](https://github.com/TUMFTM/truckscenes-devkit/blob/main/docs/schema_truckscenes.md)
 
-支持新数据源的方法是实现 `Dataset` 接口或生成 `manifest.tsv`。每行依次为整数 UTC 微秒、传感器名、相对载荷路径。`tools/truckscenes.py` 从官方 ZIP 按需读取，利用标定将 LiDAR、雷达转换到自车坐标，右雷达帧最多配对 40 ms 内的左雷达帧。Boreas 适配器继续使用 PNG 相机、六字段 LiDAR、Navtech 极坐标强度及 Applanix 位姿。Navtech 的订阅结果可用极坐标强度推得回波位置，速度字段只用于 TruckScenes 这类有真实相对速度的点云。 [Boreas 传感器参考](https://github.com/utiasASRL/pyboreas/blob/master/DATA_REFERENCE.md)
+适配器生成 `manifest.tsv`。每行依次是整数 UTC 微秒、传感器名、相对载荷路径。各侧 LiDAR 在车头顶部 LiDAR 的 35 ms 时间窗内对齐，雷达在右前雷达的 30 ms 时间窗内对齐，按标定与同期位姿转入参考帧的车体坐标。车辆状态采用底盘数据的官方采集时间，位姿选择 12 ms 内最近的官方记录。 [TruckScenes 官方数据结构](https://github.com/TUMFTM/truckscenes-devkit/blob/main/docs/schema_truckscenes.md)
 
 ## 调用链和链接
 
