@@ -26,6 +26,8 @@
 
 录制从 DRVLOG01 开始，随后为 40 字节小端 Header、payload 和 payload CRC32。Header 包含 magic、类型、序号、UTC 微秒、发送单调时间与长度。格式按 Linux x86-64 设计。tests/verify_capture.py 对照原始文件验证字节、序号与 UTC。
 
+回放录制进程的 100 Hz 车辆状态主题默认使用独立的 64 条队列，吸收同步写盘期间的短时积压。可用 `--record-state-queue` 调整。其余回放主题及订阅进程按普通队列参数运行。
+
 ## iceoryx 源码带读
 
 1. 读 iceoryx_posh/source/runtime/posh_runtime.cpp 的 runtime 注册、端口申请。查 source/roudi 的应用心跳和丢失进程清理代码，再对照异常退出的 RouDi 日志。

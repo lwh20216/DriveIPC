@@ -251,6 +251,8 @@ def supervise(args, out):
             outputs = {"record": "capture.drive", "scene": "scene.json"}
             for label in consumers:
                 switch = ("--output", out / outputs[label]) if label in outputs else ()
+                if label == "record":
+                    switch += ("--state-queue", args.record_state_queue)
                 node(label, "consume", "--role", label, "--queue", args.queue, "--qos", args.qos, *switch)
             senders = ["pub-" + sensor for sensor in ("camera", "lidar", "radar", "state")]
             for label in senders:
@@ -304,6 +306,8 @@ def main():
     p.add_argument("--scenario", choices=("replay", "stress", "pool"), default="replay")
     p.add_argument("--loops", type=int, default=1)
     p.add_argument("--queue", type=int, default=8)
+    p.add_argument("--record-state-queue", type=int, default=64,
+                   help="replay recorder's separate vehicle-state FIFO (1–64)")
     p.add_argument("--qos", choices=("drop", "block"), default="drop")
     p.add_argument("--delay-ms", type=int, default=40)
     p.add_argument("--bytes", type=int, default=1024 * 1024)
@@ -315,6 +319,8 @@ def main():
         if not a.redis: p.error("--history requires --redis")
         print(json.dumps(redis_store(a.redis)))
         return
+    if not 1 <= a.record_state_queue <= 64:
+        p.error("--record-state-queue must be between 1 and 64")
     a.bin = a.bin.resolve()
     a.manifest = a.manifest.resolve()
     out = (a.output or ROOT / "runs" / timestamp()).resolve()

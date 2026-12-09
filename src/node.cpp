@@ -254,7 +254,12 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
     Logic logic(role, log, args, session);
     std::vector<std::unique_ptr<iox::popo::UntypedSubscriber>> subscribers;
     for (const auto stream : streams)
-        subscribers.emplace_back(new iox::popo::UntypedSubscriber(topic(session, stream), subscribeOptions(args)));
+    {
+        auto options=subscribeOptions(args);
+        if (role=="record" && stream==Kind::State)
+            options.queueCapacity=args.number("state-queue",options.queueCapacity,1,64);
+        subscribers.emplace_back(new iox::popo::UntypedSubscriber(topic(session,stream),options));
+    }
     iox::popo::WaitSet<> wait;
     for (const auto& sub : subscribers)
         if (wait.attachState(*sub, iox::popo::SubscriberState::HAS_DATA).has_error())
