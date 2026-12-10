@@ -2,6 +2,8 @@
 
 按 [README](../README.md) 安装并构建。执行 tools/demo.sh --qt 打开工作台并点击「运行场景」。首次会准备 TruckScenes 城市混合片段和标定。若已有旧的本地场景，可以只补标定。
 
+Qt 启动的任务默认将结果写入 Redis 历史。请将 redis-server 和 redis-cli 加入 PATH。监督器按需启动自己的本地 Unix socket 服务，CLI 可以省略 Redis。Boreas 导入另需 NumPy、Pillow 和 Requests，在 Ubuntu 24.04 安装 python3-numpy、python3-pil、python3-requests。
+
     python3 tools/truckscenes.py data/truckscenes/city-mixed --refresh-calibration
 
 ## 三面板工作台

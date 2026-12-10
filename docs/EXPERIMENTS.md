@@ -1,5 +1,27 @@
 # 可复现的性能与恢复实验
 
+## v3.1 实录 LiDAR 四传输复测
+
+在 Ubuntu 24.04.3 VMware 虚拟机上使用 Release 二进制（GCC 13.3、CMake 3.28），源码为 `v3.1.0`。宿主 CPU 为 Ryzen 5 7640HS，虚拟机 4 vCPU、5.7 GiB RAM。监督器、RouDi 和被测进程继承两个逻辑核的亲和性。用城市混合预设的已转换 LiDAR 前 64 帧循环发送。每轮 180 帧、目标 60 Hz、两个消费者、无外加处理延迟。四种机制每轮均交付 360 次、557,269,440 字节，指纹皆为 `4f6aecdc79e2260c`，没有错过整帧周期。每种机制运行三轮，随机种子由工具固定。 [逐轮对照](benchmark-v3.1-lidar.csv)
+
+```bash
+python3 tools/bench.py --manifest data/truckscenes/city-mixed/manifest.tsv --stream lidar \
+  --hz 60 --samples 180 --consumers 2 --repeat 3 --cpu-cores 2 --output runs/v31-lidar-bench
+```
+
+载荷准备、填充与发送前校验在时延起点之前。接收端记录到达时刻后做 CRC，发回包含序号、到达时刻与 CRC 的 ACK。发送端收到两端 ACK 才进入下一帧。吞吐以周期首时点到最后 ACK 的有效交付字节为分子，包含两个消费者的接收量。这样可以比较控速、单帧在途时的交付代价，饱和带宽与队列积压另用持续试验。原生 POSIX 共享内存在此场景采用一槽、发布序号和控制管道。iceoryx 的动态发现、任意订阅扇出与 RouDi 清理属于额外能力。
+
+CPU 和内存从另一核上的进程每约 100 ms 采集一次。沿监督器的 `/proc/<pid>/task/<pid>/children` 找到对应的 `drive-bench` 和两个已就绪子进程。对三个进程的 `stat` 用户态、内核态 tick 做首尾差分，除以采样间隔得到单核 100% 口径的组 CPU。对同一轮采样中三个 `status:VmRSS` 和 `smaps_rollup:Pss` 分别聚合，取每轮峰值。进程组排除 RouDi、监督器和采样器，RSS 会重复计算共享页，PSS 对共享页按所有映射进程分摊。它们都含预载入载荷与程序开销。这里没有汇总内核 Pipe/Socket 缓冲或 RouDi 的独立内存，也没有把组 PSS 解释为传输自身的净开销。 [CPU/RSS/PSS 按轮记录](benchmark-v3.1-resources.csv)
+
+| 方法 | 组 CPU 中位数 | 组 RSS 峰值中位数 | 组 PSS 峰值中位数 |
+| --- | ---: | ---: | ---: |
+| Pipe | 21.43% | 298.29 MiB | 102.28 MiB |
+| UDS | 14.55% | 298.43 MiB | 102.35 MiB |
+| POSIX shm | 7.94% | 302.89 MiB | 103.79 MiB |
+| iceoryx | 8.68% | 310.14 MiB | 103.35 MiB |
+
+在这组实测中，两种共享内存方案以较低 CPU 完成相近的交付吞吐。原生 shm 的 P95 为 1.405 ms，iceoryx 为 1.570 ms，Pipe 为 9.354 ms。与下文其他试验相比，共享内存方式在不同条件下相互领先。方法选择还取决于消费者生命周期、发现、丢帧策略和后续部署方式。重新测量时需保留逐轮数据、载荷指纹、调度条件和模式参数。
+
 ## Boreas 完整序列与 Qt 监控
 
 本机下载了 `boreas-2024-12-04-14-44` 的 3,999 个官方相机、LiDAR 和雷达对象。按采集时间关联 33,863 条 Applanix 状态后，数据清单覆盖 **169.31 秒**。原始下载量约 12.90 GiB，适配后传感器载荷共约 2.83 GiB。数据没有通过短片循环延长。 [Boreas AWS 数据](https://registry.opendata.aws/boreas/)
