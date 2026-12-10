@@ -18,5 +18,5 @@ struct RecordedWorkload
     uint32_t maxBytes = 0;
 };
 
-RecordedWorkload recordedWorkload(const std::string& manifest, Kind stream);
+RecordedWorkload recordedWorkload(const std::string& manifest, const std::string& capture, Kind stream);
 } // namespace drive

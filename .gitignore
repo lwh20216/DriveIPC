@@ -19,6 +19,8 @@ __pycache__/
 *.so
 *.log
 *.core
+*.drive
+*.drive.partial
 core
 core.[0-9]*
 *.tmp

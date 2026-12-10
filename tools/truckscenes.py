@@ -339,6 +339,33 @@ def dump(path, value):
     path.write_text(json.dumps(value, ensure_ascii=False, separators=(",", ":"))+"\n")
 
 
+def write_calibration(output, tables, sample_ids):
+    cameras = {row["token"] for row in tables["sensor"] if row["channel"] == CAMERA}
+    calibrated = {row["token"]: row for row in tables["calibrated_sensor"] if row["sensor_token"] in cameras}
+    tokens = {row["calibrated_sensor_token"] for row in tables["sample_data"] if row["sample_token"] in sample_ids}
+    matches = tokens & calibrated.keys()
+    if len(matches) != 1:
+        raise ValueError(f"expected one {CAMERA} calibration, got {len(matches)}")
+    camera = calibrated[matches.pop()]
+    k = camera["camera_intrinsic"]
+    transform = rotation(camera["rotation"])
+    fields = [k[0][0], k[1][1], k[0][2], k[1][2], *(v for row in transform for v in row), *camera["translation"]]
+    pending = output/"calibration.txt.partial"
+    pending.write_text("DVCAL01 " + " ".join(format(value, ".17g") for value in fields) + "\n")
+    pending.replace(output/"calibration.txt")
+
+
+def refresh_calibration(output):
+    info = json.loads((output/"source.json").read_text())
+    if info.get("dataset") != "MAN TruckScenes":
+        raise ValueError("calibration refresh requires a prepared TruckScenes scene")
+    cache = output/".man-truckscenes-metadata-v1.2-mini.zip"
+    tab = metadata(cache if cache.is_file() else output.parent/cache.name)
+    scene = next(row for row in tab["scene"] if row["name"] == info["sequence"])
+    write_calibration(output, tab, {row["token"] for row in tab["sample"] if row["scene_token"] == scene["token"]})
+    print(f"Exported official {CAMERA} calibration to {output/'calibration.txt'}", flush=True)
+
+
 def write_annotations(output, tab, keyframes, origin):
     frames = {round(frame["timestamp"]):[] for frame in keyframes}
     targets = indexed(tab["instance"])
@@ -493,6 +520,7 @@ def prepare(output, name, seconds, workers, label=None):
             manifest.append((stamp,"state",dst))
             state_times.add(stamp)
         annotations = write_annotations(root,tab,keyframes,start_translation)
+        write_calibration(root, tab, ids)
         turns = [yaw(poses[row["ego_pose_token"]]["rotation"]) for row in keyframes]
         turn = sum(abs(math.remainder(b-a,2*math.pi)) for a,b in zip(turns,turns[1:]))
         counts = {kind:sum(row[1]==kind for row in manifest) for kind in ("camera","lidar","radar","state")}
@@ -520,6 +548,7 @@ if __name__ == "__main__":
     choice.add_argument("--scene")
     choice.add_argument("--preset", choices=[item["id"] for item in json.loads(PRESETS.read_text())["scenes"]])
     choice.add_argument("--refresh-annotations",action="store_true",help="add 3D dimensions to existing local annotations")
+    choice.add_argument("--refresh-calibration",action="store_true",help="export camera calibration without re-downloading sensor data")
     parser.add_argument("--seconds", type=float, default=20)
     parser.add_argument("--workers", type=int, default=12)
     args = parser.parse_args()
@@ -527,6 +556,8 @@ if __name__ == "__main__":
         parser.error("seconds must be 1–20 and workers 1–16")
     if args.refresh_annotations:
         refresh_annotations(args.output)
+    elif args.refresh_calibration:
+        refresh_calibration(args.output)
         raise SystemExit(0)
     presets = json.loads(PRESETS.read_text())
     selection = next((item for item in presets["scenes"] if item["id"] == (args.preset or presets["default"])),None)

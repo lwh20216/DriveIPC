@@ -30,6 +30,7 @@ QString topicName(const QString& stream);
 QString byteSize(double bytes);
 QImage radarImage(const QByteArray& packet);
 
+class RawTelemetry;
 class RoadView;
 class RouteView;
 class SrView;
@@ -38,15 +39,17 @@ class SubscriberPanel final : public QWidget
 {
   public:
     explicit SubscriberPanel(QWidget* parent = nullptr);
-    void loadDataset(const QString& manifest, const std::vector<drive::Event>& states);
+    void loadDataset(const QString& manifest, const drive::Dataset* data, const std::vector<drive::Event>& states);
     void refresh(const QString& directory, bool active);
     void seekArchive(double position);
+    void seekTime(quint64 utc);
     void selectLayer(const QString& layer);
     void showRaw();
 
   private:
     void display(const QByteArray& row);
     void selectHistory(int index);
+    void indexHistory();
     bool measuredPose(quint64 time,drive::Vehicle& pose) const;
     QJsonArray referenceObjects(quint64 time,quint64& gap) const;
     QString current_;
@@ -54,7 +57,9 @@ class SubscriberPanel final : public QWidget
     QJsonArray annotations_;
     struct TimedPose { quint64 time; drive::Vehicle data; };
     std::vector<TimedPose> states_;
-    QList<QByteArray> snapshots_;
+    struct Snapshot { quint64 time; qint64 offset; };
+    QList<Snapshot> snapshots_;
+    int shownSnapshot_=-1;
     bool historyLoaded_ = false;
     bool active_ = false;
     QTabWidget* tabs_;
@@ -69,9 +74,11 @@ class SubscriberPanel final : public QWidget
     QLabel* pose_;
     QLabel* decision_;
     QLabel* thumbnail_;
+    QLabel* targetStatus_;
+    QLabel* planarStatus_;
+    QTableWidget* targets_;
     QCheckBox* showLabels_;
     QComboBox* layers_;
-    QSlider* slider_;
     QLabel* timeline_;
     QPlainTextEdit* raw_;
 };
@@ -94,7 +101,6 @@ class TelemetryPanel final : public QWidget
     QString folder_;
     bool active_ = false;
     QTabWidget* tabs_;
-    QComboBox* source_;
     QList<QPair<QString,QString>> files_;
     QLabel* stamp_;
     QLabel* message_;
@@ -103,6 +109,6 @@ class TelemetryPanel final : public QWidget
     QTableWidget* secondary_ = nullptr;
     QTableWidget* mappings_ = nullptr;
     RouteView* route_ = nullptr;
-    QPlainTextEdit* raw_;
+    RawTelemetry* raw_;
 };
 } // namespace console

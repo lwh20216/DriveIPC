@@ -1,42 +1,54 @@
 # 从零部署与 Qt 使用
 
-## 第一次运行
+按 [README](../README.md) 安装并构建。执行 tools/demo.sh --qt 打开工作台并点击「运行场景」。首次会准备 TruckScenes 城市混合片段和标定。若已有旧的本地场景，可以只补标定。
 
-先按 README 安装依赖，再执行 `DRIVE_QT=ON tools/build.sh`。构建脚本会准备固定版本的 iceoryx，也可以通过 `ICEORYX_PREFIX` 复用安装。用 `tools/demo.sh --qt` 打开工作台并点击「运行场景」。默认实车片段约 20 秒，工作台按性能页配置的轮次播放，默认一次。结束后，发布端时间轴可以定位输入帧，订阅端时间轴可以定位实际收到的结果快照。
+    python3 tools/truckscenes.py data/truckscenes/city-mixed --refresh-calibration
 
-业务消费者用 iceoryx 的 `WaitSet` 在消息到达时唤醒。SR 页面运行期间约每 120 ms 读取最新快照。业务进程按消息事件唤醒，录制按数据源的完整序列进行。
+## 三面板工作台
 
-命令行可以跑同一条链路。运行 `tools/demo.sh --output runs/first-scene` 后，用 `python3 tests/verify_capture.py runs/first-scene/capture.drive data/truckscenes/city-mixed/manifest.tsv` 逐条核验原始数据、UTC、序号及 CRC。多轮录制时把相同的 `--loops` 值传给校验脚本。运行目录还包含每个进程的日志、原始内省 TSV、`scene-history.jsonl` 和统计结果。可用 `DRIVE_SCENE=city-snow tools/demo.sh --qt` 启动雪天城区。
+- 顶部的发布端和订阅端与下方的 IPC 监控共享一个当前运行目录。拖动面板标题栏可调整位置或拆成单独的窗口。也可打开「视图 → 浮动与停靠」选择面板。Ctrl+Alt+1、2、3 对应发布端、订阅端和 IPC 监控。
+- 浮动窗口可拖回主窗口，或从「浮动与停靠」取消对应的浮动状态。正常退出会自动记住主窗口尺寸、分割位置、可见面板和浮动窗口。需要重新排列时可用「视图 → 恢复默认布局」。性能实验和历史日志也在「视图」菜单。
+- IPC 三个页签都保留易读视图和原始数据。点击列名按数字或文本排序，拖动列边界改宽度。长列表每页 256 行，可切页或跟随最新。双击记录或点击「完整行」可展开和复制该行，通过「源文件」可访问完整原始数据。RSS/PSS 保持 KiB、持续时间保留 ns、CPU 保持单核百分比。共享内存映射的地址、权限、偏移、设备、inode 和路径分列显示，附带原始行。
 
-RouDi 无法启动时检查是否已经在跑其他冰羚工程、共享内存是否足够、roudi.log 是否加载正确配置。个别进程未 READY 就先看对应日志。依赖 qt-cmake 的用户也可在 Qt Creator 打开 CMakeLists.txt，选 Desktop GCC，并设置 DRIVE_QT=ON、依赖路径和 DRIVE_ROUDI_EXECUTABLE，选择 drive-console 运行。
+## 长时间回放
 
-## 各界面与后端
+在「数据场景 → Boreas 完整驾驶序列」选用 `boreas-2024-12-04-14-44`。未本地准备时 Qt 调用同一个下载工具。导入其他序列时输入官方序列编号。支持断点保留已转换的帧，可再次选择同一序列继续下载。
 
-| 页面或按钮 | 使用方法 |
+    python3 tools/boreas.py data/boreas/boreas-2024-12-04-14-44
+    ./build/drive-console --manifest data/boreas/boreas-2024-12-04-14-44/manifest.tsv
+
+完整序列共 169.31 秒。顶栏统一显示源数据位置。暂停时发布时钟冻结，RouDi、进程和 IPC 监控继续运行。继续沿用同一发布时钟，倍速对齐四路采集时序。拖动滑块可定位；也可用 Ctrl+Left、Ctrl+Right 向前后跳 10 秒。运行中定位会从目标时刻重启回放进程图，开启新的运行和录制文件，重新建立融合与跟踪历史。暂停后定位的新片段仍处于暂停状态，可用 Ctrl+Space 继续。只调整窗口布局时，进程图继续运行。
+
+启用「循环」后，顶栏显示当前轮次。循环重复当前选中的连续时间范围。顺序播放完整的 Boreas 序列时可保留默认的一轮设置。取消「录制」可降低长时间监看磁盘占用；实验的 IPC 追踪、内省和 SR 快照仍会保存。Boreas 发布端的雷达图保留实际极坐标强度，显示 0–66 m 范围预览。
+
+选择「发布端」查看原始相机、LiDAR 俯视、雷达径向速度和车辆轨迹。运行时界面从发布日志定位帧。结束后可用时间轴逐帧查看。选择「订阅端 · SR」查看 NanoDet 检测、跟踪障碍物和当前前向风险。拖动旋转、滚轮缩放、双击复位。需要判断某个模型的来源时打开「融合目标明细」，对照目标 ID、车体前向及横向距离、跟踪速度和实测雷达径向速度。二维俯视提供独立传感器观测，界面给出帧时间差。
+
+SR 默认使用实测融合目标。数据清单旁有官方标注时可单独切到参考层。旧场景缺少标注尺寸可运行 truckscenes.py 加 --refresh-annotations。原始订阅快照能查 pose、vision、cloud、radar_summary、tracks 和 decision 的采集时间和序号。
+
+## 录制及恢复
+
+1. 运行一次后，在「数据场景」菜单选择「使用本次运行的录制」，或手动打开其他 capture.drive。
+2. 点击「回放录制」。有内嵌标定的录制可独立重跑整条链路。
+3. 到「性能实验」点击「录制回归」。监督器用同一个文件跑两轮，校验原始数据和六路业务输出。结果列出可比较的 SHA-256，作跨构建基线时用命令行 --baseline 指定之前的 semantic.json。
+4. 录制或清单均可作为四种 IPC 对照的载荷输入。持续负载固定用该输入的 LiDAR。进行多组比较时，保持设备、载荷和消费者数一致。
+5. 「故障自检」自动注入慢端、动态订阅、持块异常退出以及重启，显示实际 PID、Chunk 段和偏移。「内存池耗尽」单独查证 16 MiB 档耗尽与重借。
+
+## IPC 页面与日志
+
+| 页面 | 证据来源 |
 | --- | --- |
-| 数据场景 | 选择三个 TruckScenes 场景或其他兼容的 `manifest.tsv`。首次选择预设会启动官方下载。 |
-| 运行场景 / 停止 | 启动监督器、RouDi、四个发布者、业务和内省进程。停止时监督器回收本轮所有子进程。 |
-| 发布端 | 实车相机、LiDAR 俯视、俯视雷达点和车辆轨迹。青色表示相对接近，橙色表示相对远离。实时帧由发布日志定位；停止后可拖动时间轴按采集时间对齐预览。 |
-| 订阅端 · SR | 独立 `scene` 进程订阅实际业务输出。3D SR 可拖动旋转、滚轮缩放，双击复位，模式菜单切换纯感知、官方标注参考和叠加。二维俯视与原始 JSON 也可查看。旧的本地 TruckScenes 场景可用 `python3 tools/truckscenes.py data/truckscenes/city-mixed --refresh-annotations` 更新标注尺寸，无需重下传感器数据。 |
-| 队列压力 | 调生产者数、字节、Hz、条数、FIFO、消费者延迟及 drop/block，尝试 2 发布者、80 Hz、360 条、256 KiB、FIFO 2、65 ms |
-| 内存池耗尽 | 重复借用 12 MiB 并持有，等待池用量可见，释放后验证再借 |
-| 动态订阅与异常测试 | 在性能页的下拉菜单，适用于真实链路或队列压力运行。异常退出令本轮动态消费者收到 SIGKILL。 |
-| IPC 监控 / 通信拓扑 | 通过 RouDi 端口按主题整理发布者和订阅者。取样证据、发布速率来自应用记录，原始数据页包括端口、队列、服务发现和吞吐 TSV。 |
-| IPC 监控 / 共享内存与 Chunk | 看各池用量、最低空闲数、相同 Chunk 的收发和本地释放，以及各进程的共享段映射。原始数据页列出池历史、`/proc` 映射和 Chunk 事件。 |
-| IPC 监控 / 系统资源 | 看 PID、线程、状态、CPU、RSS、PSS 和系统内存，也可直接查看 `/proc` 采集的 TSV。 |
-| 持续负载 | 用场景里的实录 LiDAR 测原采集节奏及设定 Hz，比较 1、2、4 个消费者，慢端延迟在性能页配置。每个订阅者的统计在运行目录的 readers.csv。 |
-| IPC 对照 | 选择当前场景的 LiDAR、相机、雷达或底盘负载，同参运行 Pipe、UDS、POSIX shm 和 iceoryx，可限制 CPU 核数。CSV 和 JSON 保存每轮的序列指纹、P99 和吞吐。 |
-| 历史与日志 | 读取 Redis 后双击某次运行可加载参数及本地快照，可切换监督器输出、进程日志和 Redis 服务日志。用「打开本次运行目录」查看完整日志和录制。 |
+| 通信拓扑 | RouDi 发出的端口及队列内省，加可按进程查看的应用取样记录 |
+| 共享内存与 Chunk | 池的已用和最低空闲数，/proc 映射及 loan/publish/take/release 埋点 |
+| 系统资源 | /proc 的进程状态、CPU、RSS/PSS 和线程数据 |
+| 历史与日志 | Redis 保存本次实验摘要。监督器日志、各进程日志和原始数据在本地运行目录 |
 
-## 源码阅读与练习
+CLI 与 Qt 启动相同的后端。调试模型、丢帧和样本内容时常用以下命令。
 
-1. core.hpp 看取样类型与 manifest 接口，再看 core.cpp 的 Loan / Received，画出每条异常路径的资源归属。
-2. node.cpp 找 publisher 与 consume，理解抽样、CRC 与跨进程同步。
-3. inspect.cpp 测一条生命周期。先把同一序号的相对偏移和进程的 maps 对上，再在同一池观察占用与恢复。
-4. bench.cpp 画四种发送和接收的复制边界，说明何时使用比较公平的一条在途窗口。改变 payload、消费者数和目标频率，分别报告吞吐与时延。
-5. console.cpp 的 start 对应 run.py 的 supervise。顺着 updateView 找回每一项数值的实际来源。
-6. 练习接入另一个真实数据集。先建立小片段和源数据校验，再决定是否需要扩充 Wire 类型。
+    tools/demo.sh --output runs/first-scene
+    python3 tests/verify_capture.py runs/first-scene/capture.drive data/truckscenes/city-mixed/manifest.tsv
+    build/driveipc source-info --capture runs/first-scene/capture.drive --verify 1
+    python3 tools/run.py --capture runs/first-scene/capture.drive --speed 0.8 --qos block --output runs/retry
 
-## GDB 示例
+旧 DRVLOG01 可加 --calibration path/to/calibration.txt。需要限制推理线程数时可以用 --vision-threads 1。调整 --confidence 后用回归基线比较变化。若 RouDi 启动失败，检查该机器是否已有另一个 RouDi、/dev/shm 可用空间及对应 roudi.log。若某节点未就绪，检查该节点日志。命令行模式可省略 --redis。
 
-使用 RelWithDebInfo 构建目录保留调试符号。断点会扰动实时进程，先用 shm 对照分支学习 fork、等待和定位。打开 gdb，以 build/drive-bench 为程序，参数 shm --bytes 131072 --samples 10 --consumers 2。设置 set follow-fork-mode parent，给 drive::waitUntil 下断点，run 后查看 bt 和 info threads。继续运行后再阅读对照结果。对于已经运行的业务进程，从系统资源页读 PID，调试权限按 Linux 宿主配置。
+Qt Creator 可打开 CMakeLists.txt，用 Desktop kit 指定 DRIVE_QT=ON 并配置 iceoryx、ONNX Runtime SDK 和 Qt 的 CMAKE_PREFIX_PATH，实际运行目标为 drive-console。先用 tools/build.sh 可准备这些依赖。在 GDB 对 drive::Loan 或 drive::Received 下断点时可用低速短回放，避免断点改变满速 IPC 实验结果。

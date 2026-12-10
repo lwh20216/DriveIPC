@@ -1,5 +1,71 @@
 # 可复现的性能与恢复实验
 
+## Boreas 完整序列与 Qt 监控
+
+本机下载了 `boreas-2024-12-04-14-44` 的 3,999 个官方相机、LiDAR 和雷达对象。按采集时间关联 33,863 条 Applanix 状态后，数据清单覆盖 **169.31 秒**。原始下载量约 12.90 GiB，适配后传感器载荷共约 2.83 GiB。数据没有通过短片循环延长。 [Boreas AWS 数据](https://registry.opendata.aws/boreas/)
+
+| 数据主题 | 原采集平均频率 | 原速回放并录制 | Qt 在 1.5 倍速下回放 |
+| --- | ---: | ---: | ---: |
+| 相机 | 10.00 Hz | 1,694 | 1,694 |
+| LiDAR | 9.61 Hz | 1,627 | 1,627 |
+| Navtech 毫米波雷达 | 4.01 Hz | 678 | 678 |
+| Applanix 车辆状态 | 200.00 Hz | 33,863 | 33,863 |
+
+两次均发布完整的六路业务结果，未观察到队列溢出或 Chunk 借用失败。1× 回放使用 block 策略、队列容量 24。录制的 37,862 条载荷逐包匹配清单数据、UTC、序号与 CRC。发布者和多个订阅者匹配相同 Chunk 身份的原始与业务样本共 45,115 条。原速测试 CPU 视觉推理 P95 约 30.64 ms。由 LiDAR 发布到决策发布的 P95 约 308.29 ms，包含低频雷达时间窗闭合及业务处理。
+
+    python3 tools/run.py --manifest data/boreas/boreas-2024-12-04-14-44/manifest.tsv \
+        --qos block --queue 24 --output runs/boreas-record
+    python3 tests/verify_capture.py runs/boreas-record/capture.drive data/boreas/boreas-2024-12-04-14-44/manifest.tsv
+    ./build/drive-console --manifest data/boreas/boreas-2024-12-04-14-44/manifest.tsv \
+        --qos block --queue 24 --speed 1.5 --no-record --demo --monitor-tab 2 --raw
+
+Qt 实测使用三面板默认布局及 IPC 原始表刷新。另用城市混合片段在运行中逐个拆分、调整窗口大小和重新停靠，期间 RouDi PID 和发送序号连续。关闭并重新打开应用后恢复了已保存的浮动窗口。回放控制测试覆盖暂停后的序号冻结、倍速切换、循环边界以及定位到 10.300 秒后保持暂停并从目标时刻继续。
+
+## 实车感知、录制回放与恢复
+
+当前链路在 4 vCPU、5.7 GiB 内存的 VMware 虚拟机上用 NanoDet CPU 两线程跑完约 19.5 秒的 TruckScenes 城市混合片段。发布、录制和离线决策以原采集时钟运行。
+
+| 指标 | 本机实测 |
+| --- | ---: |
+| 四路原始包全量核验 | 2,723 条，逐条匹配数据、UTC、序号与 CRC |
+| 相机检测与融合输出 | 195 帧推理，196 帧 LiDAR 融合和前向决策 |
+| 推理耗时 P50 / P95 | 19.76 / 31.78 ms |
+| LiDAR 发布到离线决策发布 P95 | 142.14 ms |
+| 发布者与多订阅者匹配相同 Chunk | 3,888 条，含原始和业务主题 |
+| 同步超时、Chunk 借用失败 | 0 / 0 |
+
+195 帧汇总共输出 606 个二维检测框。196 帧包含 4,724 个三维目标观测，其中 288 个附带相机类别，3,978 个带已关联的雷达径向速度。这些数字是跨帧观测次数。推理耗时包含模型的预处理、前向和后处理。链路耗时还包含时间同步等待、业务处理和 IPC，不含 GUI 绘制时间。
+
+    tools/demo.sh --output runs/city-verified
+    python3 tests/verify_capture.py runs/city-verified/capture.drive data/truckscenes/city-mixed/manifest.tsv
+    python3 tools/regression.py --capture runs/city-verified/capture.drive --output runs/city-regression
+    python3 tools/run.py --scenario recovery --hz 45 --bytes 262144 --output runs/recovery-verified
+    python3 tools/run.py --scenario pool --output runs/pool-verified
+
+源文件的 CRC、SHA-256、采集时间和序号逐包校验。回归工具比较两轮六路输出的序号、采集时间和 payload CRC，生成 semantic.json 和各主题的摘要。与以前的构建比较时，通过 --baseline 指定先前的 semantic.json。命令使用较保守的 0.8 倍播放时钟和 block 策略，让每轮都处理完整序列。算法数值回归与识别精度评估分别进行。
+
+对城市混合整段录制进行了两轮直放。每轮原始数据一致，六路业务共 3,115 条输出的序号、时间和 CRC 均一致。另分别回放了雪天城区和雨天高速前 5 秒，均完成视觉推理、目标融合、决策和四路录制。
+
+一次以 45 Hz、256 KiB 做的故障自检发出 360 帧。快端收到 360 帧，慢端在两槽队列收到 116 帧。测试在动态订阅者持有 Chunk 时结束它，观察到 RouDi 移除对应 runtime，替换进程随后取样并释放。耗尽测试实测 16 MiB 档占用峰值 4、最终回落至 0，释放后借回的共享段和偏移与先前持有过的一块相同。
+
+### 直接用录制载荷比较 IPC
+
+城市混合前 6 秒的录制提供 60 帧 LiDAR。每种传输在目标 60 Hz 下用同一序列循环发送 75 帧，两轮各完成 150 次交付，载荷指纹 b2f072c9b4de00b6。以两轮尾延迟的中位数统计，单位 ms。
+
+| 机制 | P95 | P99 |
+| --- | ---: | ---: |
+| Pipe | 8.023 | 13.461 |
+| Unix Domain Socket | 3.715 | 5.798 |
+| POSIX shm | 0.658 | 1.791 |
+| iceoryx | 0.522 | 1.466 |
+
+    python3 tools/bench.py --capture runs/city-verified/capture.drive --stream lidar \
+        --hz 60 --samples 75 --consumers 2 --repeat 2
+    python3 tools/continuous.py --capture runs/city-verified/capture.drive \
+        --rates 120 --readers 2 --queue 2 --slow-ms 55 --seconds 2
+
+上述 ACK 实测使用 6 秒截取录制。复现相同指纹时先在录制阶段加 --duration 6。独立的 120 Hz 持续负载各发 240 帧，正常组两端均收齐，加入 55 ms 慢端后两种共享内存实现的快端仍各收 240 帧，慢端均收到 38 帧，池峰值为 4。定时器与 CPU 调度会影响尾延迟，以及受限队列的精确丢包数。
+
 ## 平台与方法
 
 验证机为 Ubuntu 24.04 VMware 虚拟机，4 vCPU（AMD Ryzen 5 7640HS），约 5.7 GiB 内存、2.9 GiB /dev/shm。GCC 13.3，DriveIPC 及 iceoryx Classic v2.0.8 使用 Release 构建。系统允许 /proc 资源采集，perf stat 事件探测在 perf_event_paranoid=4 下被拒绝，因此本报告没有硬件计数。时延均取同机单调时钟；常规运行的 trace 含日志成本，对照基准不写每条应用 trace。
@@ -27,7 +93,7 @@ python3 tools/bench.py --roudi "$PWD/build-deps/prefix/bin/iox-roudi" \
 
 在该工作负载下两种共享内存方式的 P95 显著低于两个流式通道，原生 shm 与 iceoryx 接近；iceoryx 这组样本的最坏时延更高，不能据此推断每一种主机和负载都更快。控速、CRC、不同传输的唤醒机制与顺序投递都影响结果。比较带宽时要报告速率、实发数量、确认模式、尾延迟以及是否满足目标计划。
 
-## 真实链路和异常实验
+## 历史版本的真实链路和异常实验
 
 - TruckScenes 城市转弯片段约 19.5 秒。录制了 196 张相机图像、196 帧 LiDAR、385 包雷达和 196 条车辆状态，973 条消息全部通过源字节、UTC、序号和 CRC 校验。SR 订阅者收到了五路业务结果。原始及业务主题合计有 2142 条样本的发布者和至少两个订阅者记录了相同 Chunk 身份，申请失败 0 次。数据来自同一台验证机的一次运行。
 - 历史基准中的 Boreas 6 秒片段，录制 60 张相机、58 帧 LiDAR、24 条毫米波雷达和 58 条状态。对照文件逐条检查源字节、UTC、序号和 CRC。200 条原始消息在至少两路消费者与发布者日志中匹配同一共享段和相对偏移。

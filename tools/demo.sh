@@ -9,6 +9,9 @@ case "$scene" in
 esac
 manifest="$root/data/truckscenes/$scene/manifest.tsv"
 if [ ! -s "$manifest" ]; then python3 "$root/tools/truckscenes.py" "$root/data/truckscenes/$scene" --preset "$scene"; fi
+if [ ! -s "$root/data/truckscenes/$scene/calibration.txt" ]; then
+    python3 "$root/tools/truckscenes.py" "$root/data/truckscenes/$scene" --refresh-calibration
+fi
 export ROUDI=${ROUDI:-"${ICEORYX_PREFIX:-$root/build-deps/prefix}/bin/iox-roudi"}
 if [ "${1:-}" = "--qt" ]; then
     shift

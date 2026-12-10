@@ -182,13 +182,14 @@ void benchmark(const std::string& label, const Options& args)
     const auto method = choose(label);
     auto capacity = static_cast<uint32_t>(args.number("bytes", 1048576, 64, MAX_BYTES));
     const auto manifest=args.get("manifest");
+    const auto capture=args.get("capture");
     const auto payloadFile=args.get("payload");
     const auto stream=kind(args.get("stream","lidar"));
     RecordedWorkload source;
-    ensure(manifest.empty() || payloadFile.empty(),"use one of --manifest and --payload");
-    if (!manifest.empty())
+    ensure(!((!manifest.empty() || !capture.empty()) && !payloadFile.empty()),"use one input source");
+    if (!manifest.empty() || !capture.empty())
     {
-        source=recordedWorkload(manifest,stream);
+        source=recordedWorkload(manifest,capture,stream);
         capacity=source.maxBytes;
     }
     else if (!payloadFile.empty())

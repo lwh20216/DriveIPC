@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Headless Linux supervisor. It owns RouDi and the children it starts."""
 import argparse
-import contextlib
+from contextlib import suppress
 import csv
 import fcntl
 import json
@@ -16,6 +16,8 @@ import time
 import uuid
 
 ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_ROUDI = os.getenv("ROUDI", shutil.which("iox-roudi") or
+                          str(Path(os.getenv("ICEORYX_PREFIX", ROOT / "build-deps/prefix")) / "bin/iox-roudi"))
 RUN = True
 
 
@@ -26,11 +28,13 @@ def stop(*_):
 
 def finish(process, signum=signal.SIGTERM):
     if process.poll() is None:
-        os.killpg(process.pid, signum)
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signum)
     try:
         return process.wait(timeout=3)
     except subprocess.TimeoutExpired:
-        os.killpg(process.pid, signal.SIGKILL)
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
         return process.wait(timeout=3)
 
 
@@ -42,6 +46,55 @@ def atomic(path, contents):
     temp = path.with_name(path.name + ".partial")
     temp.write_text(contents)
     temp.replace(path)
+
+
+class PlaybackClock:
+    def __init__(self, args, directory):
+        source = ("--capture", args.capture) if args.capture else ("--manifest", args.manifest)
+        info = subprocess.run([str(args.bin/"driveipc"), "source-info", *map(str,source)],
+                              text=True, capture_output=True, timeout=30)
+        if info.returncode:
+            raise RuntimeError(info.stderr.strip() or "could not index replay source")
+        bounds = json.loads(info.stdout)
+        self.first = bounds["first_us"]
+        self.start = self.first+round(args.start*1e6)
+        self.end = bounds["last_us"]
+        if self.start>self.end:
+            raise RuntimeError("seek position is beyond the source range")
+        if args.duration:
+            self.end = min(self.end,self.start+args.duration*1000000)
+        self.period = self.end-self.start+750000
+        self.cycles = 0 if args.repeat else args.loops
+        self.anchor = 0
+        self.media = 0
+        self.rate = round(args.speed*1000)
+        self.paused = args.paused
+        self.path = directory/"playback.tsv"
+
+    def publish(self):
+        atomic(self.path, "\t".join(map(str,(self.anchor,self.media,self.rate,int(self.paused),self.first,
+                                                  self.start,self.end,self.period,self.cycles)))+"\n")
+
+    def configure(self, command):
+        if command in ("pause","resume"):
+            rate = self.rate
+            pause = command=="pause"
+        elif command.startswith("speed "):
+            try:
+                speed = float(command.split()[1])
+                if not 0.1 <= speed <= 4: return
+                rate = round(speed*1000)
+            except (IndexError, ValueError, OverflowError):
+                return
+            pause = self.paused
+        else:
+            return
+        now = time.monotonic_ns()
+        if not self.paused:
+            self.media += max(0,now-self.anchor)*self.rate//1000000
+        self.anchor = max(now,self.anchor)
+        self.rate, self.paused = rate,pause
+        self.publish()
 
 
 def wait_for(predicate, timeout, failure, *, require_running=True):
@@ -107,47 +160,76 @@ def percentile(values, percent):
     return sorted(values)[max(0, math.ceil(percent * len(values)) - 1)]
 
 
+def trace_rows(path):
+    with path.open() as source:
+        yield from csv.DictReader(source, delimiter="\t")
+
+
 def stats(run):
-    rows = {}
-    for path in sorted(run.glob("trace-*.tsv")):
-        with path.open() as f:
-            rows[path.stem[6:]] = list(csv.DictReader(f, delimiter="\t"))
-    streams = {}
-    published = {}
-    holders = {}
-    for process, entries in rows.items():
-        for row in entries:
-            event, stream, seq = row["event"], row["stream"], row["seq"]
-            if event == "publish":
-                published.setdefault(stream, {})[seq] = (row["segment"], row["offset"])
-            if event == "take":
-                holders.setdefault((stream, seq), []).append((process, row["segment"], row["offset"]))
-    for process, entries in rows.items():
-        grouped = {}
-        for row in entries:
-            if row["event"] == "take":
-                grouped.setdefault(row["stream"], {})[row["seq"]] = row
-        for stream, received in grouped.items():
-            observations = [int(row["value"]) for row in received.values()]
-            sent = len(published.get(stream, {}))
-            nbytes = sum(int(row["bytes"]) for row in received.values())
-            period = (max(int(row["ns"]) for row in received.values())
-                      - min(int(row["ns"]) for row in received.values())) / 1e9
-            streams[f"{process}/{stream}"] = {"received": len(received), "sent": sent,
-                "missing_sequences": len(published.get(stream, {}).keys() - received.keys()),
-                "bytes": nbytes, "MiB_s_over_receive_span": nbytes / (1024**2 * period) if period > 0 else None,
-                "avg_ns": sum(observations) / len(observations), "p95_ns": percentile(observations, .95),
-                "p99_ns": percentile(observations, .99), "max_ns": max(observations)}
-    same = 0
-    for (stream, seq), owners in holders.items():
-        origin = published.get(stream, {}).get(seq)
-        if origin and len(set(owner[0] for owner in owners)) > 1 and all(owner[1:] == origin for owner in owners):
-            same += 1
-    return {"streams": streams, "same_chunk_fanout_samples": same,
-            "published": {stream: len(items) for stream, items in published.items()},
-            "loan_failures": sum(x["event"] == "loan_failed" for group in rows.values() for x in group),
-            "overflow_observations": sum(x["event"] == "overflow_observed" for group in rows.values() for x in group),
-            "pool_recoveries": sum(x["event"] == "recovered" for group in rows.values() for x in group)}
+    paths = sorted(run.glob("trace-*.tsv"))
+    published, ingress = {}, {}
+    for path in paths:
+        for row in trace_rows(path):
+            if row["event"] != "publish":
+                continue
+            published.setdefault(row["stream"], {})[row["seq"]] = (row["segment"],row["offset"])
+            if path.name == "trace-pub-lidar.tsv" and row["stream"] == "lidar":
+                ingress[row["seq"]] = int(row["value"])
+
+    role_metrics = {("vision","result"): "detections", ("fusion","result"): "track_observations",
+                    ("fusion","camera_associated"): "camera_associations",
+                    ("fusion","radar_associated"): "radar_associations", ("fusion","confirmed"): "confirmed_observations"}
+    pipeline_steps = {("planning","publish"): "lidar_to_decision", ("scene","take"): "lidar_to_sr_input"}
+    perception = dict.fromkeys(role_metrics.values(),0)
+    perception["sync_deadline_frames"] = 0
+    durations = {name:[] for name in pipeline_steps.values()}
+    inference, streams = [], {}
+    holders, mismatch = {}, set()
+    counts = dict.fromkeys(("loan_failed","overflow_observed","recovered"),0)
+    for path in paths:
+        process = path.stem[6:]
+        received = {}
+        for row in trace_rows(path):
+            event, stream, seq = row["event"],row["stream"],row["seq"]
+            if event in counts:
+                counts[event] += 1
+            if event=="take":
+                received.setdefault(stream,{})[seq] = (int(row["value"]),int(row["bytes"]),int(row["ns"]))
+                origin = published.get(stream,{}).get(seq)
+                if origin and origin!=(row["segment"],row["offset"]):
+                    mismatch.add((stream,seq))
+            metric = role_metrics.get((process,event))
+            if metric:
+                perception[metric] += int(row["value"])
+                if process=="fusion" and event=="result" and int(float(row["extra"])) & 16:
+                    perception["sync_deadline_frames"] += 1
+            if event=="inference_ns":
+                inference.append(int(row["value"]))
+            step = pipeline_steps.get((process,event))
+            if step and stream=="decision" and seq in ingress:
+                durations[step].append(int(row["ns"])-ingress[seq])
+        for stream, samples in received.items():
+            sent = published.get(stream,{})
+            latencies, sizes, times = zip(*samples.values())
+            period = (max(times)-min(times))/1e9
+            total = sum(sizes)
+            for seq in samples.keys() & sent.keys():
+                key=(stream,seq)
+                holders[key]=holders.get(key,0)+1
+            streams[f"{process}/{stream}"] = {"received": len(samples), "sent": len(sent),
+                "missing_sequences": len(sent.keys()-samples.keys()), "bytes": total,
+                "MiB_s_over_receive_span": total/(1024**2*period) if period>0 else None,
+                "avg_ns": sum(latencies)/len(latencies), "p95_ns": percentile(latencies,.95),
+                "p99_ns": percentile(latencies,.99), "max_ns": max(latencies)}
+    for step, delays in durations.items():
+        perception[step+"_samples"] = len(delays)
+        perception[step+"_p95_ns"] = percentile(delays,.95)
+    perception.update(inference_frames=len(inference),inference_p50_ns=percentile(inference,.5),
+                      inference_p95_ns=percentile(inference,.95))
+    return {"streams": streams, "same_chunk_fanout_samples": sum(n>1 and key not in mismatch for key,n in holders.items()),
+            "perception": perception, "published": {stream: len(items) for stream,items in published.items()},
+            "loan_failures": counts["loan_failed"], "overflow_observations": counts["overflow_observed"],
+            "pool_recoveries": counts["recovered"]}
 
 
 def supervise(args, out):
@@ -157,9 +239,12 @@ def supervise(args, out):
     generation = 0
     action_log = out / "control.log"
     gate = out / "start"
-    inspect_run = []
+    previous_pool = ""
     archived = {}
+    recovery = {}
+    recovery_phase = 0
     control = Path(args.control) if args.control else None
+    clock = PlaybackClock(args,out) if args.scenario=="replay" else None
     def spawn(label, argv):
         with (out / f"{label}.log").open("wb") as log:
             process = subprocess.Popen([str(value) for value in argv], stdout=log, stderr=subprocess.STDOUT,
@@ -179,13 +264,14 @@ def supervise(args, out):
             if code is not None:
                 raise RuntimeError(f"{label} exited before publishing ({code}); see {label}.log")
         return all("READY " in read(out / f"{label}.log") for label in labels)
-    def slow():
+    def slow(delay=None):
         nonlocal dynamic, generation
         if dynamic is None:
             generation += 1
             dynamic = f"dynamic-{generation}"
             node(dynamic, "consume", "--role", "slow", "--stream",
-                 "stress" if args.scenario == "stress" else "lidar", "--queue", 2, "--delay-ms", args.delay_ms)
+                 "stress" if args.scenario in ("stress", "recovery") else "lidar", "--queue", 2,
+                 "--delay-ms", args.delay_ms if delay is None else delay)
     def remove_dynamic(crash=False):
         nonlocal dynamic
         if dynamic is not None:
@@ -195,6 +281,7 @@ def supervise(args, out):
                 terminate(dynamic)
             dynamic = None
     def inspect_step(active=False):
+        nonlocal previous_pool
         if active:
             for filename in ("ports.tsv", "queues.tsv", "processes.tsv", "maps.tsv", "system.tsv", "throughput.tsv", "discovery.tsv"):
                 content = read(out / filename)
@@ -204,14 +291,23 @@ def supervise(args, out):
         pools = out / "pools.tsv"
         if pools.exists():
             content = read(pools)
-            if not inspect_run or content != inspect_run[-1]:
-                inspect_run.append(content)
-        if control and control.exists():
+            if content and content!=previous_pool:
+                with (out/"pool-history.tsv").open("a") as log:
+                    log.write(content.split("\n",1)[1] if previous_pool else content)
+                previous_pool=content
+        if not control:
+            return
+        pending = [control, *sorted(control.parent.glob(control.name+".[0-9]*"))]
+        for request in pending:
+            if request != control and not request.suffix[1:].isdecimal():
+                continue
+            claimed = out/"control.inbox"
             try:
-                action = control.read_text().strip()
-                control.unlink()
+                request.replace(claimed)
             except FileNotFoundError:
-                return
+                continue
+            action = claimed.read_text().strip()
+            claimed.unlink()
             with action_log.open("a") as log:
                 print(time.monotonic_ns(), action, file=log)
             if action == "join":
@@ -223,6 +319,45 @@ def supervise(args, out):
             elif action == "restart":
                 remove_dynamic()
                 slow()
+            elif clock:
+                clock.configure(action)
+
+    def recovery_step():
+        nonlocal recovery_phase
+        if recovery_phase == 0:
+            if "\ntake\t" not in read(out / "trace-fast.tsv"):
+                return
+            slow(1600)
+            recovery["first_pid"] = children[dynamic].pid
+            recovery_phase = 1
+            print("Recovery: dynamic subscriber joining", flush=True)
+        elif recovery_phase == 1:
+            trace = read(out / f"trace-{dynamic}.tsv").splitlines()
+            if not trace or not trace[-1].startswith("take\t"):
+                return
+            sample = trace[-1].split("\t")
+            recovery["crashed_while_holding"] = {"sequence": int(sample[5]), "segment": int(sample[8]), "offset": int(sample[9])}
+            remove_dynamic(crash=True)
+            recovery_phase = 2
+            print("Recovery: subscriber killed while holding a Chunk", flush=True)
+        elif recovery_phase == 2:
+            runtime = f"drv-dynamic-1-{recovery['first_pid']}"
+            recovered = next((line for line in read(out / "roudi.log").splitlines()
+                              if runtime in line and "removing it" in line), None)
+            if not recovered:
+                return
+            recovery["roudi_removed_runtime"] = True
+            slow(0)
+            recovery["restarted_pid"] = children[dynamic].pid
+            recovery_phase = 3
+        elif recovery_phase == 3 and "\nrelease\t" in read(out / f"trace-{dynamic}.tsv"):
+            recovery["restarted_subscriber_released"] = True
+            remove_dynamic()
+            recovery["unsubscribed_cleanly"] = "Shutting down gracefully" in read(out / "dynamic-2.log")
+            recovery_phase = 4
+            print("Recovery: replacement subscribed, released data and exited", flush=True)
+
+    consumers = ()
     try:
         roudi = spawn("roudi", [args.roudi, "-c", ROOT / "config/roudi.toml"])
         (out / "roudi.pid").write_text(str(roudi.pid))
@@ -234,36 +369,60 @@ def supervise(args, out):
         if args.scenario == "pool":
             node("reserve", "reserve", "--bytes", 12 * 1024 * 1024)
             senders = ["reserve"]
-        elif args.scenario == "stress":
-            node("fast", "consume", "--role", "slow", "--stream", "stress", "--queue", args.queue, "--qos", args.qos)
-            node("slow", "consume", "--role", "slow", "--stream", "stress", "--queue", args.queue,
-                 "--delay-ms", args.delay_ms, "--qos", args.qos)
+        elif args.scenario in ("stress", "recovery"):
+            recovery_mode = args.scenario == "recovery"
+            count = max(args.samples,8*args.hz) if recovery_mode else args.samples
+            policy = "drop" if recovery_mode else args.qos
+            node("fast", "consume", "--role", "slow", "--stream", "stress",
+                 "--queue", max(16,args.queue) if recovery_mode else args.queue, "--qos", policy)
+            node("slow", "consume", "--role", "slow", "--stream", "stress", "--queue", 2 if recovery_mode else args.queue,
+                 "--delay-ms", max(args.delay_ms,70,3000//args.hz) if recovery_mode else args.delay_ms, "--qos", policy)
             senders = []
-            for index in range(args.producers):
+            for index in range(1 if recovery_mode else args.producers):
                 label = f"stress-{index+1}"
                 senders.append(label)
                 node(label, "stress", "--gate", gate, "--bytes", args.bytes, "--hz", args.hz,
-                     "--count", args.samples, "--seq-base", index * args.samples, "--qos", args.qos)
+                     "--count", count, "--seq-base", index * count, "--qos", policy)
             wait_for(lambda: ready(["fast", "slow", *senders]),
                      12, "stress topology did not connect")
         else:
-            consumers = ("vision", "cloud", "radar", "fusion", "planning", "monitor", "record", "scene")
+            consumers = ("vision", "cloud", "radar", "fusion", "planning", "monitor", "scene")
+            if not args.no_record: consumers += ("record",)
             outputs = {"record": "capture.drive", "scene": "scene.json"}
+            source = ("--capture", args.capture) if args.capture else ("--manifest", args.manifest)
             for label in consumers:
                 switch = ("--output", out / outputs[label]) if label in outputs else ()
                 if label == "record":
                     switch += ("--state-queue", args.record_state_queue)
+                if label in ("record", "fusion", "radar"):
+                    switch += source
+                    if args.calibration:
+                        switch += ("--calibration", args.calibration)
+                if label == "vision":
+                    switch += ("--model", args.model, "--vision-threads", args.vision_threads, "--confidence", args.confidence)
                 node(label, "consume", "--role", label, "--queue", args.queue, "--qos", args.qos, *switch)
             senders = ["pub-" + sensor for sensor in ("camera", "lidar", "radar", "state")]
             for label in senders:
-                node(label, "publish", "--stream", label[4:], "--manifest", args.manifest,
-                     "--gate", gate, "--loops", args.loops, "--qos", args.qos)
+                node(label, "publish", "--stream", label[4:], *source, "--speed", args.speed,
+                     "--gate", gate, "--loops", args.loops, "--duration", args.duration, "--qos", args.qos,
+                     "--offset-us",clock.start-clock.first,"--clock",clock.path,"--repeat",int(args.repeat))
             wait_for(lambda: ready([*consumers, *senders]),
                      13, "real-world topology did not connect")
-        atomic(gate, str(time.monotonic_ns() + 500_000_000))
+        anchor = time.monotonic_ns()+500_000_000
+        if clock:
+            clock.anchor=anchor
+            clock.publish()
+        atomic(gate,str(anchor))
         print("Publishing", out, flush=True)
+        next_disk_check=time.monotonic()+1
         while RUN and any(children[n].poll() is None for n in senders):
             inspect_step(active=all(children[n].poll() is None for n in senders))
+            if time.monotonic()>next_disk_check:
+                if shutil.disk_usage(out).free<1024**3:
+                    raise RuntimeError("stopped receiving new frames to leave 1 GiB of free disk space")
+                next_disk_check=time.monotonic()+1
+            if args.scenario == "recovery":
+                recovery_step()
             unexpected = set(child.pid for name, child in children.items() if name != "roudi")
             for line in read(out / "roudi.log").splitlines():
                 if "not responding" in line and any(f"-{pid} not responding" in line for pid in unexpected):
@@ -273,37 +432,61 @@ def supervise(args, out):
                 if code is not None and (name not in senders or code != 0):
                     raise RuntimeError(f"{name} exited prematurely ({code}); see {name}.log")
             time.sleep(.06)
+        if clock and not clock.paused:
+            clock.configure("pause")
         if RUN and any(children[n].poll() != 0 for n in senders):
             raise RuntimeError("producer failed; see process logs")
         if RUN:
-            for _ in range(12):
+            deadline = time.monotonic() + (12 if consumers else 1.0)
+            while time.monotonic() < deadline and RUN:
                 inspect_step()
                 for name, child in children.items():
                     if name not in senders and child.poll() is not None:
                         raise RuntimeError(f"{name} exited while draining; see {name}.log")
-                if not RUN:
+                if consumers and all("DRAINED " in read(out / f"{name}.log") for name in consumers):
                     break
                 time.sleep(.08)
+            if consumers and RUN:
+                pending = [name for name in consumers if "DRAINED " not in read(out / f"{name}.log")]
+                if pending:
+                    raise RuntimeError("end-of-stream drain timeout: " + ", ".join(pending))
+            if args.scenario == "recovery" and RUN:
+                atomic(out / "recovery.json", json.dumps(recovery, indent=2) + "\n")
+                if recovery_phase != 4 or not recovery["unsubscribed_cleanly"]:
+                    raise RuntimeError("recovery sequence did not complete")
         return "passed" if RUN else "stopped"
     finally:
         for label in reversed(list(children)):
             terminate(label)
-        (out / "pool-history.tsv").write_text("".join(inspect_run))
+        (out/"pool-history.tsv").touch(exist_ok=True)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bin", type=Path, default=ROOT / "build")
-    p.add_argument("--roudi", default=os.getenv("ROUDI", shutil.which("iox-roudi") or "iox-roudi"))
+    p.add_argument("--roudi", default=DEFAULT_ROUDI)
     default_manifest = ROOT / "data/truckscenes/city-mixed/manifest.tsv"
     if not default_manifest.is_file():
         default_manifest = ROOT / "data/truckscenes/manifest.tsv"
-    p.add_argument("--manifest", type=Path, default=default_manifest)
+    inputs = p.add_mutually_exclusive_group()
+    inputs.add_argument("--manifest", type=Path)
+    inputs.add_argument("--capture", type=Path, help="direct replay of a DRVLOG01/02 capture.drive")
+    p.add_argument("--calibration", type=Path, help="optional DVCAL01 override for older captures")
+    p.add_argument("--model", default=os.getenv("DRIVE_MODEL", str(ROOT / "build-deps/vision/nanodet.onnx")),
+                   help="NanoDet ONNX file, or 'off' for IPC-only runs")
+    p.add_argument("--vision-threads", type=int, default=2)
+    p.add_argument("--confidence", type=float, default=0.35)
+    p.add_argument("--speed", type=float, default=1, help="replay clock multiplier (0.1–4); the first pass keeps source UTC")
+    p.add_argument("--duration", type=int, default=0, help="limit each pass to the first N source seconds; 0 means full input")
+    p.add_argument("--start", type=float, default=0, help="seconds from first sensor sample")
+    p.add_argument("--paused", action="store_true", help="wait for resume in the control file")
+    p.add_argument("--repeat", action="store_true", help="repeat the selected range until stopped")
+    p.add_argument("--no-record", action="store_true", help="omit the recorder for long monitoring sessions")
     p.add_argument("--output", type=Path)
     p.add_argument("--control", type=Path)
     p.add_argument("--redis", type=Path)
     p.add_argument("--history", action="store_true")
-    p.add_argument("--scenario", choices=("replay", "stress", "pool"), default="replay")
+    p.add_argument("--scenario", choices=("replay", "stress", "pool", "recovery"), default="replay")
     p.add_argument("--loops", type=int, default=1)
     p.add_argument("--queue", type=int, default=8)
     p.add_argument("--record-state-queue", type=int, default=64,
@@ -319,10 +502,19 @@ def main():
         if not a.redis: p.error("--history requires --redis")
         print(json.dumps(redis_store(a.redis)))
         return
-    if not 1 <= a.record_state_queue <= 64:
-        p.error("--record-state-queue must be between 1 and 64")
+    if not (1 <= a.record_state_queue <= 64 and 1 <= a.vision_threads <= 8 and 0.05 <= a.confidence <= 0.95
+            and 0.1 <= a.speed <= 4 and 0 <= a.duration <= 86400 and 0<=a.start<=86400 and 1 <= a.hz <= 10000):
+        p.error("check queue, inference, source duration and rate ranges")
+    if a.paused and not a.control:
+        p.error("--paused requires --control")
     a.bin = a.bin.resolve()
-    a.manifest = a.manifest.resolve()
+    if a.scenario == "replay" and not (a.capture or a.manifest):
+        a.manifest = default_manifest
+    for key in ("manifest", "capture", "calibration"):
+        if getattr(a,key): setattr(a,key,getattr(a,key).resolve())
+    if a.scenario == "replay" and a.model != "off":
+        a.model = str(Path(a.model).resolve())
+        if not Path(a.model).is_file(): p.error("missing model; run tools/prepare_vision.sh or pass --model")
     out = (a.output or ROOT / "runs" / timestamp()).resolve()
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
@@ -336,15 +528,40 @@ def main():
         try:
             fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
             result["status"] = supervise(a, out)
-        except (OSError, RuntimeError) as exc:
+        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             result.update(status="failed" if RUN else "stopped", detail=str(exc))
     result.update(stats(out))
     if result["status"] == "passed" and a.scenario == "replay":
         raw = {"camera", "lidar", "radar", "state"}
-        missing = any(result["streams"].get("record/" + stream, {}).get("missing_sequences", 1) for stream in raw)
+        missing = not a.no_record and any(result["streams"].get("record/" + stream, {}).get("missing_sequences", 1) for stream in raw)
         scene = json.loads(read(out / "scene.json") or "{}").get("streams", {})
-        if missing or result["loan_failures"] or not {"vision","cloud","radar_summary","pose","decision"} <= set(scene):
+        actual = result["published"]
+        chain = (("vision","camera"),("cloud","lidar"),("radar_summary","radar"),("pose","state"),
+                 ("tracks","lidar"),("decision","lidar"))
+        missed_stage = [label for label,source in chain if actual.get(label,0) != actual.get(source,0)]
+        if missing or missed_stage or result["loan_failures"] or not {label for label,_ in chain} <= set(scene):
             result["status"] = "degraded"
+            result["missed_stage"] = missed_stage
+    if a.scenario == "pool" and result["status"] == "passed":
+        with (out / "trace-reserve.tsv").open() as file:
+            entries = list(csv.DictReader(file, delimiter="\t"))
+        held = {(row["segment"],row["offset"]) for row in entries if row["event"] == "loan"}
+        recovered = next(row for row in entries if row["event"] == "recovered")
+        witness = (recovered["segment"],recovered["offset"])
+        pools = [line.split("\t") for line in read(out / "pool-history.tsv").splitlines()]
+        used = [int(row[3]) for row in pools if len(row) == 6 and row[1] == "1" and row[4] == "4"]
+        result["pool"] = {"held_chunks": len(held), "same_chunk_reused": witness in held,
+                          "segment": int(witness[0]), "offset": int(witness[1]),
+                          "observed_peak_used": max(used,default=None), "last_used": used[-1] if used else None}
+        if witness not in held:
+            result.update(status="failed",detail="the recovered Chunk was not in the exhausted pool")
+    if a.scenario == "recovery" and (out / "recovery.json").exists():
+        result["recovery"] = json.loads(read(out / "recovery.json"))
+        fast = result["streams"].get("fast/stress", {})
+        slow = result["streams"].get("slow/stress", {})
+        result["recovery"]["slow_consumer_isolated"] = (fast.get("missing_sequences") == 0 and slow.get("missing_sequences", 0) > 0)
+        if result["status"] == "passed" and not result["recovery"]["slow_consumer_isolated"]:
+            result.update(status="failed", detail="fast consumer lost data or the slow queue did not overflow")
     atomic(out / "result.json", json.dumps(result, indent=2) + "\n")
     if a.redis:
         redis_store(a.redis, result)

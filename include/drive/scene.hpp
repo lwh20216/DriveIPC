@@ -8,7 +8,7 @@ namespace drive
 {
 // TruckScenes radar adapter: eight float32 fields per return, in ego coordinates.
 constexpr uint32_t RADAR_CLOUD_MAGIC = 0x31524344; // DCR1, little endian
-constexpr uint32_t CLOUD_HEIGHT_MAGIC = 0x31484344; // DCH1
+constexpr uint32_t RADAR_POWER_MAGIC = 0x31505244; // DRP1, derived polar intensity points
 constexpr int GRID_FORWARD = 80;
 constexpr int GRID_LATERAL = 60;
 constexpr int GRID_BACK = 12;
@@ -23,10 +23,6 @@ struct RadarPoint
 struct SpatialPoint
 {
     float x, y, z, value;
-};
-struct PreviewSize
-{
-    uint32_t width, height;
 };
 
 inline bool isRadarCloud(const void* payload, size_t size)

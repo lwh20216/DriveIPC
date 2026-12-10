@@ -25,20 +25,12 @@ def csv_ints(value, minimum, maximum):
     return parts
 
 
-def lidar_sizes(manifest):
-    sizes = []
-    total = 0
-    for row in manifest.read_text().splitlines():
-        _, kind, file = row.split()
-        if kind != "lidar":
-            continue
-        size = (manifest.parent / file).stat().st_size
-        if len(sizes) == 64 or total + size > 96*1024*1024:
-            break
-        sizes.append(size)
-        total += size
+def lidar_sizes(binary, source):
+    info = subprocess.run([binary/"driveipc", "source-info", *source], check=True,
+                          text=True, stdout=subprocess.PIPE, timeout=30)
+    sizes = json.loads(info.stdout)["lidar_workload_sizes"]
     if len(sizes) < 2:
-        raise ValueError("a manifest with two or more LiDAR sweeps is required")
+        raise ValueError("at least two LiDAR sweeps are required")
     return sizes
 
 
@@ -48,7 +40,7 @@ def start(command, log):
                                 start_new_session=True)
 
 
-def experiment(args, directory, method, rate, readers, slow, casesize):
+def experiment(args, source, directory, method, rate, readers, slow, casesize):
     directory.mkdir()
     roudi = inspector = process = None
     peak = None
@@ -64,7 +56,7 @@ def experiment(args, directory, method, rate, readers, slow, casesize):
                 raise RuntimeError(f"RouDi exited, see {directory/'roudi.log'}")
             inspector = start([args.bin/"driveipc", "inspect", "--name", "continuous-inspect",
                                "--session", "continuous-inspect", "--output", directory], directory/"inspect.log")
-        process = start([args.bin/"drive-continuous", method, "--manifest", args.manifest, "--output", directory,
+        process = start([args.bin/"drive-continuous", method, *source, "--output", directory,
                          "--hz", rate, "--seconds", args.seconds, "--queue", args.queue, "--chunks", args.chunks,
                          "--consumers", readers, "--slow-ms", slow], directory/"sender.log")
         deadline = time.monotonic() + args.seconds + max(1, args.queue*slow/1000) + 30
@@ -124,11 +116,12 @@ def report_csv(directory, runs):
 
 def main():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--manifest",type=Path,required=True)
+    inputs = parser.add_mutually_exclusive_group(required=True)
+    inputs.add_argument("--manifest",type=Path)
+    inputs.add_argument("--capture",type=Path)
     parser.add_argument("--output",type=Path)
     parser.add_argument("--bin",type=Path,default=run.ROOT/"build")
-    parser.add_argument("--roudi",default=os.environ.get("ROUDI",shutil.which("iox-roudi") or
-                        str(run.ROOT/"build-deps/prefix/bin/iox-roudi")))
+    parser.add_argument("--roudi",default=run.DEFAULT_ROUDI)
     parser.add_argument("--rates",default="native,60,180",type=lambda text:csv_ints(text,0,2000))
     parser.add_argument("--readers",default="1,2,4",type=lambda text:csv_ints(text,1,4))
     parser.add_argument("--slow-ms",type=int,default=45)
@@ -146,13 +139,18 @@ def main():
         cpus=run.restrict_cpus(args.cpu_cores)
     except (OSError,ValueError) as error:
         parser.error(str(error))
-    args.manifest=args.manifest.resolve()
+    if args.capture: args.capture = args.capture.resolve()
+    if args.manifest: args.manifest = args.manifest.resolve()
+    source = ["--capture", args.capture] if args.capture else ["--manifest", args.manifest]
     args.bin=args.bin.resolve()
     out=(args.output or run.ROOT/"runs"/("continuous-"+run.timestamp())).resolve()
     out.mkdir(parents=True,exist_ok=True)
     if any(out.iterdir()):
         parser.error("output directory must be empty")
-    sizes=lidar_sizes(args.manifest)
+    try:
+        sizes=lidar_sizes(args.bin, source)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        parser.error(str(exc))
     # Reserve space for the app header, iceoryx ChunkHeader and alignment.
     pool_size=((max(sizes)+256+4095)//4096)*4096
     space=shutil.disk_usage("/dev/shm").free
@@ -177,7 +175,7 @@ def main():
                                     raise RuntimeError("interrupted")
                                 slug=f"{len(result['runs'])+1:02d}-{method}-{rate or 'native'}hz-{readers}r-{slow}ms"
                                 print(f"Running {slug}",flush=True)
-                                record=experiment(args,out/slug,method,rate,readers,slow,pool_size)
+                                record=experiment(args,source,out/slug,method,rate,readers,slow,pool_size)
                                 record["repeat"]=repeat
                                 result["runs"].append(record)
                                 run.atomic(out/"result.json",json.dumps(result,indent=2)+"\n")

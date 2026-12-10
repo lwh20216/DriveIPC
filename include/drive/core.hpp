@@ -11,7 +11,7 @@
 
 namespace drive
 {
-enum class Kind : uint32_t { Camera, Lidar, Radar, State, Vision, Cloud, RadarResult, Pose, Decision, Stress };
+enum class Kind : uint32_t { Camera, Lidar, Radar, State, Vision, Cloud, RadarResult, Pose, Decision, Stress, Tracks };
 Kind kind(const std::string& name);
 const char* name(Kind kind);
 
@@ -27,6 +27,8 @@ struct Header
 };
 constexpr uint32_t MAGIC = 0x44524956;
 constexpr uint32_t MAX_BYTES = 14 * 1024 * 1024;
+constexpr uint32_t END_OF_STREAM = 0x454f5301;
+inline bool isEnd(const Header& header) { return header.bytes == 0 && header.reserved == END_OF_STREAM; }
 struct Vehicle
 {
     double x, y, z, speed, yaw;
@@ -42,6 +44,9 @@ struct Event
     Kind stream;
     std::string path;
     uint32_t size;
+    uint64_t sequence = 0;
+    uint64_t offset = 0;
+    uint32_t format = 0;
 };
 class Dataset
 {
@@ -49,8 +54,23 @@ class Dataset
     virtual ~Dataset() = default;
     virtual const std::vector<Event>& events() const = 0;
     virtual void read(const Event& event, void* destination) const = 0;
+    virtual const std::string& calibration() const = 0;
 };
 std::unique_ptr<Dataset> openManifest(const std::string& path);
+std::unique_ptr<Dataset> openCapture(const std::string& path);
+std::unique_ptr<Dataset> openSource(const std::string& manifest, const std::string& capture);
+std::string readCalibration(const std::string& path);
+
+class CaptureWriter
+{
+  public:
+    CaptureWriter(const std::string& path, const std::string& calibration);
+    void append(const Header& header);
+    void finish();
+  private:
+    std::string path_;
+    std::ofstream output_;
+};
 
 class Options
 {
@@ -58,6 +78,7 @@ class Options
     Options(int argc, char** argv);
     std::string get(const std::string& key, const std::string& fallback = {}) const;
     uint64_t number(const std::string& key, uint64_t fallback, uint64_t min, uint64_t max) const;
+    double real(const std::string& key, double fallback, double min, double max) const;
   private:
     std::map<std::string, std::string> items_;
 };
@@ -103,7 +124,7 @@ class Trace
   public:
     Trace(const std::string& file, std::string node);
     void event(const char* event, Kind stream, uint64_t seq, uint32_t bytes, uint64_t value = 0,
-               const void* payload = nullptr, double extra = 0);
+               const void* payload = nullptr, double extra = 0, uint64_t utcUs = 0);
   private:
     std::ofstream out_;
     std::string node_;

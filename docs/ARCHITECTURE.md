@@ -1,32 +1,39 @@
 # 架构、协议与源码
 
-## 工程模型
+## 数据与进程
 
-域控制器将传感器生产、计算、记录和监控划分为独立进程，用服务发现组织通信。这个工程在一台 Linux 机器上演示 POSIX 进程与服务化通信问题。 [AUTOSAR Adaptive](https://www.autosar.org/standards/adaptive-platform/)
-
-| 实采数据 | Wire 结构 | 当前业务处理 |
+| 实采数据 | IPC 载荷 | 业务输出 |
 | --- | --- | --- |
-| TruckScenes 前左相机 1980×943 | 官方 JPEG 字节 | libjpeg 灰度解码，计算平均亮度、抽样边缘数量和边缘预览 |
-| TruckScenes 三路车顶 LiDAR | 六个 float32 字段，前四个是车体坐标 x/y/z 与强度，后两个保留 | 区域过滤、最近前向点、1 m 平面占用格 |
-| TruckScenes 六路雷达 | `DCR1`、`uint32` 点数，逐点存储 `x y z vx vy vz rcs radial`，字段为 float32 | 车体区域回波过滤，输出位置和相对径向速度 |
-| TruckScenes 车辆位姿和底盘速度 | 5 个小端 double（`x y z speed yaw`） | 短时间运动预测与位置加权，雷达摘要只参与时间新鲜度标记 |
+| 前左相机 1980×943 | 官方 JPEG | vision 解码并运行 NanoDet CPU 模型，输出类别、检测框、置信度与预览 |
+| 三路车顶 LiDAR | 6 个 float32，前 4 个为车体 x/y/z 与强度 | cloud 去地面、体素聚类，输出高度格与带方向和尺寸的 3D 框 |
+| 六路毫米波雷达 | DCR1、点数和 x/y/z/vx/vy/vz/rcs/radial | radar 输出 ROI 内的实际回波位置及相对径向速度 |
+| 底盘状态 | 5 个小端 double，依次为 x/y/z/speed/yaw | fusion 发布定位输入，并用它对齐其他传感器帧 |
 
-离线规则根据视觉、点云和定位消息的 UTC 时间差与前向点位置输出 0/1/2 诊断码。定位用车辆状态的量测和速度做平滑，雷达摘要只提供新鲜度信息。`scene` 订阅这五路结果，在释放 iceoryx 样本前复制处理后的少量预览数据，落盘为 `scene.json` 和 `scene-history.jsonl`。`scene` 读到点云高度格后把相连的高格拟合成近似目标体积，在归还输入 Chunk 后生成 Qt 快照。Qt 将点云和雷达校正到同一参考位姿再投影。带车辆、行人和两轮车外形的参考模型使用官方标注的类别、尺寸和姿态。前向诊断取车前 6–60 m 且离地至少 0.35 m 的点，按 1 m 区间要求至少四个点。6 m 下界来自当前 TruckScenes 回放的自车近场回波分布。诊断窗口和 3D 视野中的参考区域共用同一组参数。 [TruckScenes 官方数据结构](https://github.com/TUMFTM/truckscenes-devkit/blob/main/docs/schema_truckscenes.md)
+其余独立角色是 fusion、planning、scene、record 和 monitor。fusion 订阅三个感知主题和底盘状态，发布定位及融合目标。planning 只依赖融合目标。scene 消费六路业务输出，写入 Qt 读取的 scene.json 与历史快照。record 同时消费四路原始数据，monitor 统计原始样本与决策主题，inspect 通过 RouDi 内省和 /proc 获取系统证据。
 
-适配器生成 `manifest.tsv`。每行依次是整数 UTC 微秒、传感器名、相对载荷路径。各侧 LiDAR 在车头顶部 LiDAR 的 35 ms 时间窗内对齐，雷达在右前雷达的 30 ms 时间窗内对齐，按标定与同期位姿转入参考帧的车体坐标。车辆状态采用底盘数据的官方采集时间，位姿选择 12 ms 内最近的官方记录。 [TruckScenes 官方数据结构](https://github.com/TUMFTM/truckscenes-devkit/blob/main/docs/schema_truckscenes.md)
+## 时序与坐标
 
-## 调用链和链接
+1. 导入阶段按 TruckScenes 校准和同期位姿把 LiDAR 与雷达变换到各自参考帧的车体坐标，x 向前，y 向左，z 向上。LiDAR 和雷达内部的跨传感器近邻匹配窗分别为 35 ms、30 ms。底盘速度用原始底盘记录，车辆位姿采用 12 ms 内的官方近邻。calibration.txt 使用官方相机内参及 camera-to-ego 外参。 [TruckScenes 数据结构](https://github.com/TUMFTM/truckscenes-devkit/blob/main/docs/schema_truckscenes.md)
+2. 在线回放阶段以 LiDAR 的采集 UTC 为基准，相机和雷达的近邻窗分别为 ±70 ms、±55 ms。各进程进度水位确保等待时间窗闭合。底盘在两侧各 45 ms 内插值，航向用最短角路径。边缘缺少插值对时允许 18 ms 内最近值。LiDAR 源时钟推进 600 ms 后可降级输出，并显式标记超时。
+3. 融合先将 LiDAR 框从激光帧时刻的车体变到局部世界坐标，再变到相机帧的车体，最后用相机外参的逆变换和针孔投影得到像素框。同一个视觉框至多给一个 LiDAR 障碍物提供语义。雷达回波用相同的运动补偿对齐到 LiDAR 车体坐标，按空间距离关联，保留相对径向速度。这个速度字段的含义与跟踪得到的纵向速度不同。
+4. 跟踪用世界坐标下的常速度预测、位置门控和轻量 alpha-beta 更新。ID 第二次匹配变成已确认。输出来自当前 LiDAR 量测，未匹配的历史轨迹至多保留 450 ms 给下一帧关联。没有匹配到视觉的框继续作为未分类障碍显示。
+5. planning 计算自车前向走廊内已确认目标的距车头距离及可用 TTC。码 0 表示缺少位姿，1 表示走廊内无告警，2 表示达到距离或 TTC 阈值。诊断使用按当前传感器安装位置设定的简化车头参数。SR 以同一个融合序号和采集时间绑定风险目标。官方标注用于参考模式，感知、融合和决策均直接读取业务输入。
 
-1. tools/run.py 的 supervise 启动与管理 RouDi 及子进程。就绪屏障通过同一个单调时钟门文件同步起跑。
-2. driveipc publish → Dataset::read → Loan → UntypedPublisher::publish。源文件读入借来的 payload。生产者在发布前标记采集 UTC、序号和单调时钟。
-3. driveipc consume → WaitSet → UntypedSubscriber::take → Received → Logic::consume。局部 RAII 对象离开作用域后释放引用。边缘、前向点、雷达摘要和姿态各自向下游发布。
-4. driveipc inspect 的 Listener 接收进程主题，ServiceDiscovery 查询注册服务，类型化订阅采集 pool、port、queue 和 throughput。CPU 与内存使用 Linux /proc，统计快照原子重命名提交。
-5. drive-console 通过 QProcess 调同一监督器；日志、TSV 与 JSON 支持独立运行和回看。Redis 保存在私有 Unix socket 上的 AOF；每次结果和配置作为一个条目持久化。
-6. CMake 静态 `drive-core` 使用 C++14、zlib、iceoryx_posh 和 Threads。`driveipc` 另链接 libpng 和 libjpeg，`drive-bench` 链接 `drive-core`。启用 `DRIVE_QT` 会追加 C++17 的 `drive-console`（Qt Widgets）。Python 标准库负责下载、进程编排与汇总。
+## IPC、录制与构建
 
-录制从 DRVLOG01 开始，随后为 40 字节小端 Header、payload 和 payload CRC32。Header 包含 magic、类型、序号、UTC 微秒、发送单调时间与长度。格式按 Linux x86-64 设计。tests/verify_capture.py 对照原始文件验证字节、序号与 UTC。
+1. tools/run.py 启动 RouDi、发布端、业务节点及内省节点。单调时钟门文件同步起跑。末尾用各输入的 EOS 标记确认完整排空。等待超时、样本数缺失和 loan 失败在结果中可见。
+2. driveipc publish 用 Dataset::read 把清单文件或录制文件中的载荷读到 Loan Chunk。driveipc consume 用 WaitSet 按到达事件取样。Received 析构释放当前订阅者的引用。等待上限用于检查连接和终止。
+3. vision/scene 的解码或小结果复制是应用处理开销。原始 JPEG、点云和雷达按借用的共享块扇出。上游相对指针段 ID 和偏移提供可对照证据。
+4. DRVLOG02 在 8 字节签名后存放小端 uint32 标定长度以及标定文本。余下每条是 40 字节小端 Header、payload、payload CRC32。Header 包含流、序号、采集 UTC、发送单调时间、长度和格式标记。录制先写 .partial，关闭后原子更名。DRVLOG01 仍可读，旧录制可以通过 --calibration 提供外参。回放保留首轮采集时间及序号并重写发送时钟，多轮间隔加 750 ms，避免同步窗跨轮误匹配。
+5. 直接回放的内存索引记录偏移、时间与长度，四个发布进程各读自己的数据。过短、流类型错误或大小超限在索引阶段报错，读取时校验 CRC。高频底盘录制队列默认 64，可用 --record-state-queue 调整。
+6. drive-core 和业务 IPC 使用 C++14，C++17 的 drive-vision 适配 ONNX Runtime CPU SDK，链接 libpng 和 libjpeg。Qt6 Widgets 使用 C++17。Python 标准库完成下载、编排和实验汇总。Redis 通过仅本机可访问的 Unix socket 保存实验配置与摘要。
 
-回放录制进程的 100 Hz 车辆状态主题默认使用独立的 64 条队列，吸收同步写盘期间的短时积压。可用 `--record-state-queue` 调整。其余回放主题及订阅进程按普通队列参数运行。
+## Boreas 与长时间运行
+
+- 适配器枚举官方 S3 下每条公开序列的相机、Velodyne LiDAR 和 Navtech 雷达对象，保留文件名中的采集时戳。相机转为 1224×1024 JPEG，LiDAR 转到车体轴、裁剪工作区并在区内每三个回波保留一个。雷达极坐标 PNG 原样传输。Applanix 在传感器时间范围内保持约 200 Hz，打包至单文件。清单可附加字节偏移与长度，发布进程读取对应帧或状态条目。 [Boreas 官方数据结构](https://github.com/utiasASRL/pyboreas/blob/master/DATA_REFERENCE.md)
+- DVCAL02 在相机内外参后加入雷达到车体的旋转与平移。第二代 Navtech 图像按 6,859 列与约 0.0438 m 分辨率解码。阈值来自当前扫描的强度分布，小范围抑制相邻峰，输出用校准变换转到车体坐标的强度回波。空间关联保留强度，只有具备速度字段的毫米波输入才会填写径向速度。 [Boreas Road Trip 雷达格式](https://journals.sagepub.com/doi/pdf/10.1177/02783649261479362#page=6)
+- 监督器原子发布 `playback.tsv` 的单调时钟锚点、源时间位置、倍速和暂停位。四个发布进程据此计划各自的真实采集帧，同一个时钟驱动所有 Qt 面板。运行中定位会排空旧进程图，然后在选中源时间启动新片段。首轮和定位后的首帧保留源序号。周期边界用连续的回放时间编号，源数据仍按原采集顺序读取。
+- GUI 用一个定时器刷新可见停靠面板。原始表按页读追加日志，SR 历史用 UTC 和文件偏移按需加载。统计按进程逐个读取 trace，再聚合采样时延和共享 Chunk 证据。源载荷、完整历史和录制都留在磁盘。
 
 ## iceoryx 源码带读
 

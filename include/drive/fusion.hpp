@@ -1,0 +1,56 @@
+#pragma once
+
+#include "drive/processing.hpp"
+#include <functional>
+
+namespace drive
+{
+constexpr uint32_t TRACKS_FORMAT = 0x314b5254;
+constexpr uint32_t TRACK_RADAR = 1U, TRACK_VELOCITY = 2U, TRACK_CAMERA = 4U, TRACK_CONFIRMED = 8U;
+constexpr uint32_t TRACK_DOPPLER = 16U;
+constexpr uint32_t SYNC_POSE = 1U, SYNC_CAMERA = 2U, SYNC_RADAR = 4U, SYNC_CALIBRATED = 8U, SYNC_DEADLINE = 16U;
+
+struct TrackMeta
+{
+    uint64_t cameraUs, radarUs, poseBeforeUs, poseAfterUs;
+    Vehicle ego;
+    uint32_t flags, count;
+};
+
+struct Track
+{
+    Box3d box;
+    float vx, vy, radarValue, score; // vx/vy are ego-oriented world velocity; radarValue is speed or echo power
+    uint32_t id;
+    int32_t label;
+    uint32_t flags, hits;
+};
+
+struct FusionFrame
+{
+    Header source;
+    TrackMeta meta;
+    std::vector<Track> tracks;
+};
+
+struct Decision
+{
+    Result summary;
+    uint32_t trackId, flags;
+};
+
+class Fusion
+{
+  public:
+    explicit Fusion(const std::string& calibration);
+    ~Fusion();
+    void accept(const Header& header, const std::function<void(const FusionFrame&)>& publish);
+  private:
+    class Impl;
+    std::unique_ptr<Impl> impl_;
+};
+
+bool validPose(const Vehicle& pose);
+Decision decide(const TrackMeta& meta, const std::vector<Track>& tracks);
+std::vector<Track> readTracks(const void* data, size_t size, const TrackMeta& meta);
+} // namespace drive

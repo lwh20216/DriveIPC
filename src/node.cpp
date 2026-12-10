@@ -1,4 +1,5 @@
 #include "drive/core.hpp"
+#include "drive/fusion.hpp"
 #include "drive/processing.hpp"
 #include "drive/scene.hpp"
 #include "iceoryx_posh/popo/wait_set.hpp"
@@ -44,6 +45,31 @@ uint64_t gate(const std::string& path)
     throw std::runtime_error("start gate timeout");
 }
 
+void waitReplay(const std::string& clock,uint64_t mediaUs,uint64_t start,double speed)
+{
+    if (clock.empty())
+    {
+        waitUntil(start+static_cast<uint64_t>(mediaUs*1000/speed));
+        return;
+    }
+    while (running())
+    {
+        uint64_t anchor=0,origin=0,rate=0;
+        bool paused=false;
+        if (!(std::ifstream(clock) >> anchor >> origin >> rate >> paused) || rate<100 || rate>4000)
+            throw std::runtime_error("invalid shared replay clock");
+        const auto now=ns();
+        if (paused)
+        {
+            waitUntil(now+15000000);
+            continue;
+        }
+        const auto deadline=anchor+(mediaUs>origin ? (mediaUs-origin)*1000000/rate : 0);
+        if (now>=deadline) return;
+        waitUntil(std::min(deadline,now+uint64_t{10000000}));
+    }
+}
+
 void fillHeader(Header& h, Kind stream, uint64_t seq, uint64_t utc)
 {
     h.stream = stream;
@@ -52,40 +78,72 @@ void fillHeader(Header& h, Kind stream, uint64_t seq, uint64_t utc)
     h.sentNs = ns();
 }
 
+void emitEnd(iox::popo::UntypedPublisher& publisher, Kind stream, uint64_t sequence, uint64_t stamp, Trace& trace)
+{
+    Loan packet(publisher,0);
+    if (!packet.data()) throw std::runtime_error(std::string("could not publish end marker for ") + name(stream));
+    auto& header = *packet.data();
+    header.reserved = END_OF_STREAM;
+    fillHeader(header,stream,sequence,stamp);
+    trace.event("end",stream,sequence,0);
+    packet.publish();
+}
+
 void publisher(const Options& args, const std::string& session, Trace& log, bool stress)
 {
     const auto stream = kind(args.get("stream", "stress"));
     iox::popo::UntypedPublisher publisher(topic(session, stream), publishOptions(args.get("qos") == "block"));
     std::unique_ptr<Dataset> dataset;
     std::vector<Event> frames;
+    uint64_t origin=0,end=0;
     if (stress)
     {
         const auto hz = args.number("hz", 50, 1, 10000);
         const auto count = args.number("count", 400, 1, 500000);
         const auto length = args.number("bytes", 1024 * 1024, 1, MAX_BYTES);
         for (uint64_t i = 0; i < count; ++i) frames.push_back({i * 1000000 / hz, stream, {}, static_cast<uint32_t>(length)});
+        end=frames.back().stamp;
     }
     else
     {
-        dataset = openManifest(args.get("manifest"));
+        dataset = openSource(args.get("manifest"),args.get("capture"));
+        const auto duration = args.number("duration",0,0,86400)*1000000;
+        origin=dataset->events().front().stamp+args.number("offset-us",0,0,86400000000ULL);
+        end=dataset->events().back().stamp;
+        if (origin>end || end-origin>86400000000ULL) throw std::runtime_error("invalid source replay range");
+        if (duration) end=std::min(end,origin+duration);
+        uint64_t ordinal=0;
         for (const auto& frame : dataset->events())
-            if (frame.stream == stream) frames.push_back(frame);
+        {
+            if (frame.stream!=stream) continue;
+            ++ordinal;
+            if (frame.stamp<origin || (duration && frame.stamp-origin>=duration)) continue;
+            frames.push_back(frame);
+            if (!frame.sequence) frames.back().sequence=ordinal;
+        }
     }
-    if (frames.empty()) throw std::runtime_error("selected sensor has no events");
     std::cout << "READY " << name(stream) << std::endl;
-    auto start = gate(args.get("gate"));
-    const auto origin = dataset ? dataset->events().front().stamp : 0;
-    const auto end = dataset ? dataset->events().back().stamp : frames.back().stamp;
+    const auto start = gate(args.get("gate"));
+    const auto clock=args.get("clock");
     const auto loops = args.number("loops", 1, 1, 50);
+    const auto repeat=dataset && args.number("repeat",0,0,1);
+    const auto speed = args.real("speed",1,0.1,4);
+    const auto period = end-origin+(dataset ? 750000 : 200000);
     uint64_t seq = args.number("seq-base", 0, 0, 100000000);
-    for (uint64_t loop = 0; loop < loops && running(); ++loop)
+    uint64_t stamp = origin;
+    for (uint64_t loop = 0; (loop < loops || repeat) && running(); ++loop)
     {
+        const auto base = seq;
+        if (frames.empty()) waitReplay(clock,loop*period+end-origin,start,speed);
         for (const auto& f : frames)
         {
             if (!running()) break;
-            waitUntil(start + (f.stamp - origin) * 1000);
+            waitReplay(clock,loop*period+f.stamp-origin,start,speed);
             if (!running()) break;
-            ++seq;
+            if (f.sequence > std::numeric_limits<uint64_t>::max()-base || (!f.sequence && seq == std::numeric_limits<uint64_t>::max()))
+                throw std::runtime_error("replay sequence overflow");
+            seq = f.sequence ? base+f.sequence : seq+1;
+            stamp = f.stamp+loop*period;
             Loan packet(publisher, f.size);
             auto* head = packet.data();
             if (!head)
@@ -97,14 +155,15 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
             auto* target = const_cast<unsigned char*>(bytes(*head));
             if (dataset) dataset->read(f, target);
             else std::memset(target, static_cast<int>(seq & 255), f.size);
-            fillHeader(*head, stream, seq, stress ? 0 : f.stamp);
+            head->reserved = f.format;
+            fillHeader(*head, stream, seq, stress ? 0 : stamp);
             const auto sent = head->sentNs;
             log.event("publish", stream, seq, f.size, sent, head);
             packet.publish();
-            log.event("publish_done", stream, seq, f.size, ns() - sent);
+            log.event("publish_done",stream,seq,f.size,ns()-sent,nullptr,0,f.stamp);
         }
-        start += (end - origin + 200000) * 1000;
     }
+    if (dataset && running()) emitEnd(publisher,stream,seq,stamp,log);
 }
 
 template<class T>
@@ -133,8 +192,22 @@ void emit(iox::popo::UntypedPublisher& publisher, Kind stream, const Header& inp
     if (detail && !detail->empty()) std::memcpy(target+sizeof(T), detail->data(), detail->size());
     header.reserved = format;
     fillHeader(header, stream, input.sequence, input.utcUs);
+    log.event("algorithm_crc",stream,header.sequence,header.bytes,fingerprint(target,header.bytes),nullptr,0,header.utcUs);
     log.event("publish", stream, header.sequence, header.bytes, header.sentNs, &header);
     loan.publish();
+}
+
+std::string calibration(const Options& args)
+{
+    const auto file = args.get("calibration");
+    if (!file.empty())
+    {
+        const auto text = readCalibration(file);
+        if (text.empty()) throw std::runtime_error("empty or missing calibration override: " + file);
+        return text;
+    }
+    const auto manifest = args.get("manifest"), capture = args.get("capture");
+    return manifest.empty() && capture.empty() ? std::string{} : openSource(manifest,capture)->calibration();
 }
 
 class Logic
@@ -143,99 +216,111 @@ class Logic
     Logic(std::string role, Trace& trace, const Options& args, const std::string& session)
         : role_(std::move(role)), trace_(trace)
     {
-        if (role_ == "record")
-        {
-            const auto target = args.get("output");
-            record_.open(target, std::ios::binary);
-            if (!record_) throw std::runtime_error("cannot open recording: " + target);
-            record_.write("DRVLOG01", 8);
-        }
+        if (role_ == "record") record_ = std::make_unique<CaptureWriter>(args.get("output"),calibration(args));
         if (role_ == "scene") scene_ = std::make_unique<SceneSink>(args.get("output"));
-        if (role_ == "vision") output_ = Kind::Vision;
+        if (role_ == "vision")
+        {
+            output_ = Kind::Vision;
+            vision_ = std::make_unique<VisionDetector>(args.get("model"),args.number("vision-threads",2,1,8),
+                                                       args.real("confidence",0.35,0.05,0.95));
+        }
         if (role_ == "cloud") output_ = Kind::Cloud;
-        if (role_ == "radar") output_ = Kind::RadarResult;
-        if (role_ == "fusion") output_ = Kind::Pose;
+        if (role_ == "radar")
+        {
+            output_ = Kind::RadarResult;
+            radar_ = RadarCalibration(calibration(args));
+        }
+        const auto options = publishOptions(args.get("qos") == "block");
+        if (role_ == "fusion")
+        {
+            output_ = Kind::Tracks;
+            poses_ = std::make_unique<iox::popo::UntypedPublisher>(topic(session,Kind::Pose),options);
+            fusion_ = std::make_unique<Fusion>(calibration(args));
+        }
         if (role_ == "planning") output_ = Kind::Decision;
-        if (output_ != Kind::Stress) publish_ = std::make_unique<iox::popo::UntypedPublisher>(topic(session, output_));
-        delay_ = args.number("delay-ms", 0, 0, 10000) * 1000000;
+        if (output_ != Kind::Stress)
+            publish_ = std::make_unique<iox::popo::UntypedPublisher>(topic(session,output_),options);
+        delay_ = args.number("delay-ms",0,0,10000)*1000000;
     }
+
     void consume(const Header& h)
     {
-        if (delay_) waitUntil(ns() + delay_);
-        if (role_ == "record")
-        {
-            const uint32_t sum = fingerprint(bytes(h), h.bytes);
-            record_.write(reinterpret_cast<const char*>(&h), sizeof(h));
-            record_.write(reinterpret_cast<const char*>(bytes(h)), h.bytes);
-            record_.write(reinterpret_cast<const char*>(&sum), sizeof(sum));
-            if (!record_) throw std::runtime_error("record write failed");
-        }
-        if (role_ == "vision") processed(h, visionResult(h));
-        if (role_ == "cloud") processed(h, cloudResult(h));
-        if (role_ == "radar") processed(h, radarResult(h));
+        if (delay_) waitUntil(ns()+delay_);
+        if (record_) record_->append(h);
+        if (vision_) processed(h,vision_->process(h));
+        if (role_ == "cloud") processed(h,cloudResult(h));
+        if (role_ == "radar") processed(h,radarResult(h,radar_));
         if (scene_) scene_->accept(h);
-        if (role_ == "fusion") fuse(h);
-        if (role_ == "planning") plan(h);
+        if (fusion_)
+        {
+            if (h.stream == Kind::State)
+            {
+                const auto pose = unpack<Vehicle>(h);
+                if (!validPose(pose)) throw std::runtime_error("invalid ego pose");
+                emit(*poses_,Kind::Pose,h,pose,trace_);
+            }
+            fuse(h);
+        }
+        if (role_ == "planning")
+        {
+            const auto meta = unpack<TrackMeta>(h,true);
+            const auto decision = decide(meta,readTracks(bytes(h),h.bytes,meta));
+            trace_.event("result",output_,h.sequence,sizeof(decision),decision.summary.count,nullptr,decision.summary.a);
+            emit(*publish_,output_,h,decision,trace_);
+        }
     }
+
+    void end(const Header& h) { if (fusion_) fuse(h); }
     void afterDispatch() { if (scene_) scene_->refresh(); }
-    void finish() { if (scene_) scene_->flush(); }
+    void finish()
+    {
+        if (scene_) scene_->flush();
+        if (record_) record_->finish();
+    }
+    void drained(const Header& h)
+    {
+        if (publish_) emitEnd(*publish_,output_,h.sequence,h.utcUs,trace_);
+        if (poses_) emitEnd(*poses_,Kind::Pose,h.sequence,h.utcUs,trace_);
+        finish();
+        std::cout << "DRAINED " << role_ << std::endl;
+    }
+
   private:
     void processed(const Header& h, const Processed& r)
     {
         const auto size = static_cast<uint32_t>(sizeof(Result)+r.detail.size());
-        trace_.event("result", output_, h.sequence, size, r.summary.count, nullptr, r.summary.a);
-        emit(*publish_, output_, h, r.summary, trace_, &r.detail, r.format);
+        trace_.event("result",output_,h.sequence,size,r.summary.count,nullptr,r.summary.a);
+        if (r.inferenceNs) trace_.event("inference_ns",output_,h.sequence,size,r.inferenceNs);
+        emit(*publish_,output_,h,r.summary,trace_,&r.detail,r.format);
     }
-    void result(const Header& h, const Result& r)
-    {
-        trace_.event("result", output_, h.sequence, sizeof(r), r.count, nullptr, r.a);
-        emit(*publish_, output_, h, r, trace_);
-    }
+
     void fuse(const Header& h)
     {
-        if (h.stream == Kind::RadarResult)
-        {
-            nearestRadarUs_ = h.utcUs;
-            return;
-        }
-        auto pose = unpack<Vehicle>(h);
-        if (lastUs_ && h.utcUs > lastUs_ && h.utcUs - lastUs_ < 500000)
-        {
-            const double dt = (h.utcUs - lastUs_) / 1e6;
-            const double predictedX = last_.x + pose.speed * std::cos(pose.yaw) * dt;
-            const double predictedY = last_.y + pose.speed * std::sin(pose.yaw) * dt;
-            // Weighted blend of the previous kinematic estimate and the dataset pose.
-            pose.x = 0.2 * predictedX + 0.8 * pose.x;
-            pose.y = 0.2 * predictedY + 0.8 * pose.y;
-        }
-        last_ = pose;
-        lastUs_ = h.utcUs;
-        trace_.event("result", output_, h.sequence, sizeof(pose),
-                     nearestRadarUs_ && h.utcUs >= nearestRadarUs_ && h.utcUs - nearestRadarUs_ < 500000, nullptr, pose.speed);
-        emit(*publish_, output_, h, pose, trace_);
+        fusion_->accept(h,[this](const FusionFrame& frame) {
+            std::vector<unsigned char> body(frame.tracks.size()*sizeof(Track));
+            if (!body.empty()) std::memcpy(body.data(),frame.tracks.data(),body.size());
+            trace_.event("result",Kind::Tracks,frame.source.sequence,static_cast<uint32_t>(sizeof(TrackMeta)+body.size()),
+                         frame.tracks.size(),nullptr,frame.meta.flags);
+            for (const auto flag : {TRACK_CAMERA,TRACK_RADAR,TRACK_CONFIRMED})
+            {
+                const auto count = std::count_if(frame.tracks.begin(),frame.tracks.end(),[flag](const Track& t) { return t.flags & flag; });
+                trace_.event(flag == TRACK_CAMERA ? "camera_associated" : flag == TRACK_RADAR ? "radar_associated" : "confirmed",
+                             Kind::Tracks,frame.source.sequence,0,count);
+            }
+            emit(*publish_,Kind::Tracks,frame.source,frame.meta,trace_,&body,TRACKS_FORMAT);
+        });
     }
-    void plan(const Header& h)
-    {
-        if (h.stream == Kind::Cloud) { lastCloud_ = unpack<Result>(h, true); cloudUs_ = h.utcUs; return; }
-        if (h.stream == Kind::Vision) { visionUs_ = h.utcUs; return; }
-        const auto pose = unpack<Vehicle>(h);
-        const auto current = [&](uint64_t time) {
-            return time != 0 && (time > h.utcUs ? time - h.utcUs : h.utcUs - time) < 500000;
-        };
-        const auto ready = current(cloudUs_) && current(visionUs_);
-        const auto close = lastCloud_.a > 0 && lastCloud_.a < 5 + pose.speed;
-        result(h, {ready ? close ? 2U : 1U : 0U, lastCloud_.a, pose.speed, 0});
-    }
+
     std::string role_;
     Trace& trace_;
     Kind output_ = Kind::Stress;
-    std::unique_ptr<iox::popo::UntypedPublisher> publish_;
-    std::ofstream record_;
+    std::unique_ptr<iox::popo::UntypedPublisher> publish_, poses_;
+    std::unique_ptr<CaptureWriter> record_;
     std::unique_ptr<SceneSink> scene_;
+    std::unique_ptr<VisionDetector> vision_;
+    std::unique_ptr<Fusion> fusion_;
+    RadarCalibration radar_;
     uint64_t delay_ = 0;
-    uint64_t nearestRadarUs_ = 0, lastUs_ = 0, cloudUs_ = 0, visionUs_ = 0;
-    Vehicle last_{};
-    Result lastCloud_{};
 };
 
 void consume(const Options& args, const std::string& session, Trace& log, const std::string& role)
@@ -244,11 +329,11 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
     if (role == "vision") streams = {Kind::Camera};
     else if (role == "cloud") streams = {Kind::Lidar};
     else if (role == "radar") streams = {Kind::Radar};
-    else if (role == "fusion") streams = {Kind::State, Kind::RadarResult};
-    else if (role == "planning") streams = {Kind::Vision, Kind::Cloud, Kind::Pose};
+    else if (role == "fusion") streams = {Kind::State, Kind::Cloud, Kind::RadarResult, Kind::Vision};
+    else if (role == "planning") streams = {Kind::Tracks};
     else if (role == "record") streams = {Kind::Camera, Kind::Lidar, Kind::Radar, Kind::State};
     else if (role == "monitor") streams = {Kind::Camera, Kind::Lidar, Kind::Radar, Kind::State, Kind::Decision};
-    else if (role == "scene") streams = {Kind::Vision, Kind::Cloud, Kind::RadarResult, Kind::Pose, Kind::Decision};
+    else if (role == "scene") streams = {Kind::Vision, Kind::Cloud, Kind::RadarResult, Kind::Pose, Kind::Tracks, Kind::Decision};
     else if (role == "slow") streams = {kind(args.get("stream", "lidar"))};
     else throw std::runtime_error("unknown consumer role " + role);
     Logic logic(role, log, args, session);
@@ -258,13 +343,15 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
         auto options=subscribeOptions(args);
         if (role=="record" && stream==Kind::State)
             options.queueCapacity=args.number("state-queue",options.queueCapacity,1,64);
+        if ((role=="fusion" && stream==Kind::State) || (role=="scene" && stream==Kind::Pose))
+            options.queueCapacity=std::max<uint64_t>(options.queueCapacity,32);
         subscribers.emplace_back(new iox::popo::UntypedSubscriber(topic(session,stream),options));
     }
     iox::popo::WaitSet<> wait;
     for (const auto& sub : subscribers)
         if (wait.attachState(*sub, iox::popo::SubscriberState::HAS_DATA).has_error())
             throw std::runtime_error("cannot attach subscriber");
-    std::vector<bool> connected(streams.size(), false);
+    std::vector<bool> connected(streams.size(), false), ended(streams.size(), false);
     bool ready = false;
     while (running())
     {
@@ -297,6 +384,15 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
                 {
                     Received hold(sub, sample.value());
                     const auto& head = hold.header();
+                    if (head.stream != streams[i] || ended[i]) throw std::runtime_error("unexpected input stream state");
+                    if (isEnd(head))
+                    {
+                        log.event("end_take",head.stream,head.sequence,0);
+                        logic.end(head);
+                        ended[i] = true;
+                        if (std::all_of(ended.begin(),ended.end(),[](bool done) { return done; })) logic.drained(head);
+                        continue;
+                    }
                     seq = head.sequence;
                     length = head.bytes;
                     const auto at = ns();
@@ -336,6 +432,34 @@ void reserve(const Options& args, const std::string& session, Trace& log)
     if (!recovered.data() || !failed) throw std::runtime_error("pressure test did not demonstrate failure and recovery");
     log.event("recovered", Kind::Stress, 0, size, 0, recovered.data());
 }
+
+void sourceInfo(const Options& args)
+{
+    const auto source = openSource(args.get("manifest"),args.get("capture"));
+    std::array<size_t,4> counts{};
+    std::vector<uint32_t> lidar;
+    size_t total = 0;
+    bool lidarClosed = false;
+    const auto verify = args.number("verify",0,0,1);
+    std::vector<unsigned char> buffer;
+    if (verify) buffer.resize(MAX_BYTES);
+    for (const auto& event : source->events())
+    {
+        ++counts[static_cast<size_t>(event.stream)];
+        if (verify) source->read(event,buffer.data());
+        if (event.stream == Kind::Lidar && !lidarClosed)
+        {
+            lidarClosed = lidar.size() == 64 || total+event.size > 96*1024*1024;
+            if (!lidarClosed) { total += event.size; lidar.push_back(event.size); }
+        }
+    }
+    std::cout << "{\"first_us\":" << source->events().front().stamp << ",\"last_us\":" << source->events().back().stamp
+              << ",\"calibrated\":" << (source->calibration().empty() ? "false" : "true")
+              << ",\"counts\":{\"camera\":" << counts[0] << ",\"lidar\":" << counts[1] << ",\"radar\":" << counts[2]
+              << ",\"state\":" << counts[3] << "},\"lidar_workload_sizes\":[";
+    for (size_t i = 0; i < lidar.size(); ++i) std::cout << (i == 0 ? "" : ",") << lidar[i];
+    std::cout << "]}\n";
+}
 }
 int inspect(const drive::Options&);
 int main(int argc, char** argv)
@@ -344,11 +468,12 @@ int main(int argc, char** argv)
     {
         if (argc < 2 || std::string(argv[1]) == "--help")
         {
-            std::cout << "driveipc publish|consume|stress|reserve|inspect [--session id --trace file ...]\n";
+            std::cout << "driveipc publish|consume|stress|reserve|inspect|source-info [--manifest FILE|--capture FILE ...]\n";
             return argc < 2 ? 2 : 0;
         }
         const Options args(argc, argv);
         const std::string mode(argv[1]);
+        if (mode == "source-info") { sourceInfo(args); return 0; }
         const auto role = args.get("role", "monitor");
         init(args.get("name", mode == "consume" ? role : mode + "-" + args.get("stream", "")));
         if (mode == "inspect") return inspect(args);

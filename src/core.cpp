@@ -6,6 +6,7 @@
 #include "iceoryx_posh/runtime/posh_runtime.hpp"
 #include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <new>
 #include <sstream>
@@ -19,7 +20,7 @@ namespace drive
 {
 namespace
 {
-constexpr const char* names[] = {"camera","lidar","radar","state","vision","cloud","radar_summary","pose","decision","stress"};
+constexpr const char* names[] = {"camera","lidar","radar","state","vision","cloud","radar_summary","pose","decision","stress","tracks"};
 
 class Manifest final : public Dataset
 {
@@ -30,6 +31,8 @@ class Manifest final : public Dataset
         if (!input)
             throw std::runtime_error("cannot open manifest: " + file);
         auto root = file.substr(0, file.find_last_of('/') + 1);
+        calibration_ = readCalibration(root + "calibration.txt");
+        std::map<std::string,uint64_t> sizes;
         std::string row;
         while (std::getline(input, row))
         {
@@ -43,25 +46,42 @@ class Manifest final : public Dataset
             if (type > Kind::State)
                 throw std::runtime_error("manifest may only contain raw sensors");
             path = root + path;
-            struct stat info {};
-            if (::stat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_size < 1
-                || info.st_size > MAX_BYTES)
-                throw std::runtime_error("invalid sensor file size: " + path);
-            events_.push_back({stamp, type, path, static_cast<uint32_t>(info.st_size)});
+            auto size=sizes.find(path);
+            if (size==sizes.end())
+            {
+                struct stat info {};
+                if (::stat(path.c_str(), &info)!=0 || !S_ISREG(info.st_mode) || info.st_size<1)
+                    throw std::runtime_error("invalid sensor file: "+path);
+                size=sizes.emplace(path,static_cast<uint64_t>(info.st_size)).first;
+            }
+            uint64_t offset=0, length=size->second;
+            line >> std::ws;
+            if (!line.eof())
+            {
+                std::string extra;
+                if (!(line >> offset >> length) || (line >> extra))
+                    throw std::runtime_error("invalid manifest byte range: "+row);
+            }
+            if (!length || length>MAX_BYTES || offset>size->second || length>size->second-offset)
+                throw std::runtime_error("invalid sensor payload range: "+path);
+            events_.push_back({stamp,type,path,static_cast<uint32_t>(length),0,offset});
         }
         if (events_.empty())
             throw std::runtime_error("empty manifest");
         std::stable_sort(events_.begin(), events_.end(), [](const Event& a, const Event& b) { return a.stamp < b.stamp; });
     }
     const std::vector<Event>& events() const override { return events_; }
+    const std::string& calibration() const override { return calibration_; }
     void read(const Event& event, void* target) const override
     {
         std::ifstream input(event.path, std::ios::binary);
+        if (event.offset) input.seekg(static_cast<std::streamoff>(event.offset));
         if (!input.read(static_cast<char*>(target), event.size))
             throw std::runtime_error("cannot read " + event.path);
     }
   private:
     std::vector<Event> events_;
+    std::string calibration_;
 };
 }
 
@@ -101,6 +121,15 @@ uint64_t Options::number(const std::string& key, uint64_t fallback, uint64_t min
     size_t read = 0;
     const auto x = std::stoull(s, &read);
     if (read != s.size() || x < min || x > max)
+        throw std::runtime_error("out of range: " + key);
+    return x;
+}
+double Options::real(const std::string& key, double fallback, double min, double max) const
+{
+    const auto s = get(key, std::to_string(fallback));
+    size_t read = 0;
+    const auto x = std::stod(s, &read);
+    if (read != s.size() || !std::isfinite(x) || x < min || x > max)
         throw std::runtime_error("out of range: " + key);
     return x;
 }
@@ -146,7 +175,8 @@ const Header& Received::header() const
     if (size < sizeof(Header))
         throw std::runtime_error("short IPC header");
     const auto& h = *static_cast<const Header*>(data_);
-    if (h.magic != MAGIC || h.bytes != size - sizeof(Header) || h.stream > Kind::Stress)
+    if (h.magic != MAGIC || h.bytes != size - sizeof(Header) || h.stream > Kind::Tracks
+        || (h.bytes == 0 && !isEnd(h)))
         throw std::runtime_error("invalid IPC payload");
     return h;
 }
@@ -160,10 +190,10 @@ Trace::Trace(const std::string& file, std::string node) : node_(std::move(node))
     if (file.empty()) return;
     out_.open(file, std::ios::out);
     if (!out_) throw std::runtime_error("cannot open trace " + file);
-    out_ << "event\tns\tpid\tnode\tstream\tseq\tbytes\tvalue\tsegment\toffset\textra\n";
+    out_ << "event\tns\tpid\tnode\tstream\tseq\tbytes\tvalue\tsegment\toffset\textra\tutc_us\n";
 }
 void Trace::event(const char* e, Kind stream, uint64_t seq, uint32_t size, uint64_t value, const void* payload,
-                  double extra)
+                  double extra, uint64_t utcUs)
 {
     if (!out_.is_open()) return;
     uint64_t segment = 0, offset = 0;
@@ -174,7 +204,7 @@ void Trace::event(const char* e, Kind stream, uint64_t seq, uint32_t size, uint6
         offset = pointer.getOffset();
     }
     out_ << e << '\t' << ns() << '\t' << getpid() << '\t' << node_ << '\t' << name(stream) << '\t' << seq
-         << '\t' << size << '\t' << value << '\t' << segment << '\t' << offset << '\t' << extra << '\n';
+         << '\t' << size << '\t' << value << '\t' << segment << '\t' << offset << '\t' << extra << '\t' << utcUs << '\n';
     out_.flush();
 }
 } // namespace drive

@@ -17,6 +17,8 @@ struct SrObject
     QVector3D ground;
     float length, width, height, yaw;
     SrShape shape;
+    bool warning = false;
+    QString caption;
 };
 
 struct SrSample

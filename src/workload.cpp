@@ -5,11 +5,11 @@
 
 namespace drive
 {
-RecordedWorkload recordedWorkload(const std::string& manifest,Kind stream)
+RecordedWorkload recordedWorkload(const std::string& manifest,const std::string& capture,Kind stream)
 {
     if (stream>Kind::State)
         throw std::runtime_error("benchmark stream must be camera, lidar, radar or state");
-    const auto input=openManifest(manifest);
+    const auto input=openSource(manifest,capture);
     RecordedWorkload source;
     size_t total=0;
     for (const auto& event : input->events())

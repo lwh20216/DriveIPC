@@ -98,7 +98,7 @@ class Mesh
     {
         const auto l=m.length,w=m.width,h=m.height;
         const QColor base=own ? QColor("#188799") : QColor("#7d95ab");
-        const QColor edge=own ? QColor("#8cf5f5") : QColor("#b4c9d8");
+        const QColor edge=m.warning ? QColor("#ffb574") : own ? QColor("#8cf5f5") : QColor("#b4c9d8");
         const QColor dark("#172d42");
         const float clearance=std::min(0.30f,h*.20f);
         const float wheels=m.shape==SrShape::Truck ? .31f : .22f;
@@ -138,7 +138,8 @@ class Mesh
         }
         if (m.shape==SrShape::Obstacle)
         {
-            body(m,0,m.length,m.width,0,m.height,QColor(54,157,180,48),QColor(101,218,229,170),1);
+            body(m,0,m.length,m.width,0,m.height,m.warning ? QColor(249,121,52,75) : QColor(54,157,180,48),
+                 m.warning ? QColor("#ffb574") : QColor(101,218,229,170),1);
             return;
         }
         if (m.shape==SrShape::Cycle)
@@ -276,7 +277,7 @@ void paintSamples(QPainter& p,const Camera& view,const SrFrame& frame)
 
 SrView::SrView(QWidget* parent) : QWidget(parent)
 {
-    setMinimumSize(475,335);
+    setMinimumSize(318,182);
     setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
     setToolTip("拖动改变 3D 视角 · 滚轮缩放 · 双击复位");
     setCursor(Qt::OpenHandCursor);
@@ -314,6 +315,7 @@ void SrView::paintEvent(QPaintEvent*)
     paintSamples(paint,camera,frame_);
 
     Mesh mesh(camera);
+    QList<QPair<QPointF,QString>> captions;
     QHash<QString,const SrObject*> previous;
     if (animate_.isActive())
         for (const auto& object : previous_)
@@ -329,13 +331,25 @@ void SrView::paintEvent(QPaintEvent*)
         }
         if (object.ground.x()<-7 || object.ground.x()>74 || std::abs(object.ground.y())>25) continue;
         mesh.target(object);
+        const auto position=modelPoint(object,0,0,object.height+0.25f);
+        if (!object.caption.isEmpty() && camera.depth(position)>0.7)
+            captions.append({camera.project(position),object.caption});
     }
-    mesh.vehicle({QString{},QVector3D(0,0,.07f),5.3f,2.35f,2.46f,0,SrShape::Truck},true);
+    mesh.vehicle({QString{},QVector3D(0,0,.07f),5.3f,2.35f,2.46f,0,SrShape::Truck,false,{}},true);
     mesh.paint(paint);
 
     QFont regular=font();
     regular.setPixelSize(12);
     paint.setFont(regular);
+    for (const auto& entry : captions)
+    {
+        const QRectF badge(entry.first-QPointF(27,13),QSizeF(54,16));
+        paint.setPen(Qt::NoPen);
+        paint.setBrush(QColor(8,28,46,222));
+        paint.drawRoundedRect(badge,3,3);
+        paint.setPen(QColor("#d2f0f2"));
+        paint.drawText(badge,Qt::AlignCenter,entry.second);
+    }
     paint.setPen(QColor("#83c9d1"));
     paint.drawText(QPointF(22,28),frame_.live ? "实时订阅" : frame_.hasData ? "记录回看" : "等待运行");
     QFont numeric=regular;
@@ -351,7 +365,7 @@ void SrView::paintEvent(QPaintEvent*)
     paint.drawText(QPointF(used+28,78),"km/h");
 
     paint.drawText(QRectF(0,18,width()-20,24),Qt::AlignRight|Qt::AlignVCenter,
-                   QString("点云目标 %1    标注模型 %2").arg(frame_.clusters).arg(frame_.references));
+                   frame_.references ? QString("官方标注 %1").arg(frame_.references) : QString("可视目标 %1").arg(frame_.clusters));
     paint.setPen(QColor("#a0bfce"));
     paint.drawText(QRectF(16,height()-31,width()-32,20),Qt::AlignLeft|Qt::AlignVCenter,
                    "青色车体＝自车  ·  虚线＝前向统计区域");

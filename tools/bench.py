@@ -17,7 +17,7 @@ import run
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bin", type=Path, default=ROOT / "build")
-    p.add_argument("--roudi", default=os.getenv("ROUDI", "iox-roudi"))
+    p.add_argument("--roudi", default=run.DEFAULT_ROUDI)
     p.add_argument("--output", type=Path)
     p.add_argument("--redis", type=Path)
     p.add_argument("--bytes", type=int, default=1048576)
@@ -29,6 +29,7 @@ def main():
     inputs=p.add_mutually_exclusive_group()
     inputs.add_argument("--payload", type=Path)
     inputs.add_argument("--manifest", type=Path, help="benchmark the same recorded sequence on all four transports")
+    inputs.add_argument("--capture", type=Path, help="benchmark a sensor stream from capture.drive")
     p.add_argument("--stream",choices=("camera","lidar","radar","state"),default="lidar")
     p.add_argument("--cpu-cores",type=int,default=0,help="restrict the experiment and RouDi to N allowed CPUs")
     a = p.parse_args()
@@ -38,8 +39,9 @@ def main():
         cpus=restrict_cpus(a.cpu_cores)
     except (OSError,ValueError) as error:
         p.error(str(error))
-    if a.manifest:
-        a.manifest=a.manifest.resolve()
+    if a.capture: a.capture = a.capture.resolve()
+    if a.manifest: a.manifest = a.manifest.resolve()
+    source = ["--capture", str(a.capture)] if a.capture else ["--manifest", str(a.manifest)] if a.manifest else []
     out = (a.output or ROOT / "runs" / ("bench-" + timestamp())).resolve()
     out.mkdir(parents=True, exist_ok=True)
     if any(out.iterdir()):
@@ -75,8 +77,8 @@ def main():
                                 "--consumers", str(a.consumers), "--delay-ms", str(a.delay_ms)]
                         if a.payload:
                             args.extend(["--payload", str(a.payload.resolve())])
-                        if a.manifest:
-                            args.extend(["--manifest",str(a.manifest),"--stream",a.stream])
+                        if source:
+                            args.extend([*source,"--stream",a.stream])
                         print(f"Running {rep+1}/{a.repeat}: {method}", flush=True)
                         with log.open("w") as file:
                             process = subprocess.Popen(args, stdout=file, stderr=subprocess.STDOUT,

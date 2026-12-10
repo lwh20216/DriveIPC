@@ -1,4 +1,5 @@
 #include "drive/scene.hpp"
+#include "drive/fusion.hpp"
 
 #include <algorithm>
 #include <array>
@@ -14,16 +15,6 @@ namespace drive
 {
 namespace
 {
-template<class T>
-T copy(const std::vector<unsigned char>& body, size_t offset = 0)
-{
-    if (offset > body.size() || sizeof(T) > body.size() - offset)
-        throw std::runtime_error("short scene result");
-    T value{};
-    std::memcpy(&value, body.data() + offset, sizeof(T));
-    return value;
-}
-
 void number(std::ostream& out, double value)
 {
     if (std::isfinite(value))
@@ -32,127 +23,112 @@ void number(std::ostream& out, double value)
         out << "null";
 }
 
-void geometry(std::ostream& out, const std::vector<unsigned char>& body)
+void geometry(std::ostream& out, const std::vector<unsigned char>& body, size_t start, size_t end)
 {
-    if ((body.size() - sizeof(Result)) % sizeof(SpatialPoint))
+    if (start > end || end > body.size() || (end-start) % sizeof(SpatialPoint))
         throw std::runtime_error("invalid geometry result length");
     out << ",\"points\":[";
-    for (size_t i = sizeof(Result); i < body.size(); i += sizeof(SpatialPoint))
+    for (size_t i = start; i < end; i += sizeof(SpatialPoint))
     {
-        if (i > sizeof(Result))
-            out << ',';
-        const auto item = copy<SpatialPoint>(body, i);
+        if (i > start) out << ',';
+        const auto item = readValue<SpatialPoint>(body.data(),body.size(),i);
         out << '[';
-        number(out, item.x); out << ',';
-        number(out, item.y); out << ',';
-        number(out, item.z); out << ',';
-        number(out, item.value); out << ']';
+        number(out,item.x); out << ',';
+        number(out,item.y); out << ',';
+        number(out,item.z); out << ',';
+        number(out,item.value); out << ']';
     }
     out << ']';
 }
 
-struct Cluster
+void box(std::ostream& out, const Box3d& b)
 {
-    double x,y,height,length,width,yaw;
-    size_t cells;
-};
-
-Cluster fitCluster(const std::vector<int>& cells, double height)
-{
-    double x=0,y=0,xx=0,xy=0,yy=0;
-    for (const auto id : cells)
-    {
-        const auto a=id/GRID_LATERAL-GRID_BACK+0.5;
-        const auto b=id%GRID_LATERAL-GRID_HALF_WIDTH+0.5;
-        x+=a; y+=b; xx+=a*a; xy+=a*b; yy+=b*b;
-    }
-    const auto n=static_cast<double>(cells.size());
-    const auto yaw=0.5*std::atan2(2.0*(xy-x*y/n),xx-yy-(x*x-y*y)/n);
-    const auto c=std::cos(yaw),s=std::sin(yaw);
-    double loX=1e9,loY=1e9,hiX=-1e9,hiY=-1e9;
-    for (const auto id : cells)
-    {
-        const auto a=id/GRID_LATERAL-GRID_BACK+0.5;
-        const auto b=id%GRID_LATERAL-GRID_HALF_WIDTH+0.5;
-        const auto u=a*c+b*s,v=-a*s+b*c;
-        loX=std::min(loX,u); hiX=std::max(hiX,u);
-        loY=std::min(loY,v); hiY=std::max(hiY,v);
-    }
-    const auto along=(loX+hiX)/2,lateral=(loY+hiY)/2;
-    return {along*c-lateral*s,along*s+lateral*c,height,hiX-loX+1,hiY-loY+1,yaw,cells.size()};
+    out << "{\"x\":"; number(out,b.x);
+    out << ",\"y\":"; number(out,b.y);
+    out << ",\"z\":"; number(out,b.z);
+    out << ",\"l\":"; number(out,b.length);
+    out << ",\"w\":"; number(out,b.width);
+    out << ",\"h\":"; number(out,b.height);
+    out << ",\"yaw\":"; number(out,b.yaw);
+    out << ",\"points\":" << b.points;
 }
 
-void obstacles(std::ostream& out,const std::vector<unsigned char>& body)
+void cloud(std::ostream& out, const std::vector<unsigned char>& body)
 {
-    std::array<float,GRID_FORWARD*GRID_LATERAL> grid{};
-    for (size_t offset=sizeof(Result); offset<body.size(); offset+=sizeof(SpatialPoint))
-    {
-        const auto point=copy<SpatialPoint>(body,offset);
-        if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.z) ||
-            point.x<-7 || point.x>=61 || std::abs(point.y)>=17 || point.z<0.42f)
-            continue;
-        if (point.x>=-3 && point.x<FRONT_START_M && std::abs(point.y)<1.5f) continue;
-        const auto x=int(point.x+GRID_BACK),y=int(point.y+GRID_HALF_WIDTH);
-        grid[x*GRID_LATERAL+y]=point.z;
-    }
-    std::vector<Cluster> models;
-    std::vector<int> pending;
-    for (int cell=0; cell<static_cast<int>(grid.size()); ++cell)
-    {
-        if (grid[cell]==0) continue;
-        double top=grid[cell];
-        grid[cell]=0;
-        pending.assign(1,cell);
-        for (size_t i=0; i<pending.size(); ++i)
-        {
-            const auto x=pending[i]/GRID_LATERAL,y=pending[i]%GRID_LATERAL;
-            for (const auto& step : {std::array<int,2>{-1,0},{1,0},{0,-1},{0,1}})
-            {
-                const auto a=x+step[0],b=y+step[1];
-                if (a<0 || a>=GRID_FORWARD || b<0 || b>=GRID_LATERAL) continue;
-                const auto adjacent=a*GRID_LATERAL+b;
-                if (!grid[adjacent]) continue;
-                top=std::max(top,double(grid[adjacent]));
-                grid[adjacent]=0;
-                pending.push_back(adjacent);
-            }
-        }
-        if (pending.size()>36 || (pending.size()==1 && top<0.9)) continue;
-        const auto model=fitCluster(pending,top);
-        if (model.length<=10.0 && model.width<=5.0 && top<=3.9) models.push_back(model);
-    }
-    std::sort(models.begin(),models.end(),[](const auto& a,const auto& b) {
-        return a.x*a.x+a.y*a.y < b.x*b.x+b.y*b.y;
-    });
+    const auto meta = readValue<CloudMeta>(body.data(),body.size(),sizeof(Result));
+    const auto begin = sizeof(Result)+sizeof(meta);
+    const auto end = begin+meta.cells*sizeof(SpatialPoint);
+    if (meta.cells > GRID_FORWARD*GRID_LATERAL || meta.boxes > MAX_BOXES || end+meta.boxes*sizeof(Box3d) != body.size())
+        throw std::runtime_error("invalid cloud result length");
+    geometry(out,body,begin,end);
     out << ",\"height_grid\":true,\"obstacles\":[";
-    for (size_t i=0; i<std::min<size_t>(36,models.size()); ++i)
+    for (size_t i = 0; i < meta.boxes; ++i)
     {
         if (i) out << ',';
-        const auto& m=models[i];
-        out << "{\"x\":" << m.x << ",\"y\":" << m.y << ",\"z\":0,\"h\":" << m.height
-            << ",\"l\":" << m.length << ",\"w\":" << m.width << ",\"yaw\":" << m.yaw
-            << ",\"cells\":" << m.cells << '}';
+        box(out,readValue<Box3d>(body.data(),body.size(),end+i*sizeof(Box3d)));
+        out << '}';
     }
     out << ']';
 }
 
 void preview(std::ostream& out, const std::vector<unsigned char>& body)
 {
-    if (body.size() == sizeof(Result))
-        return;
-    const auto dimensions = copy<PreviewSize>(body, sizeof(Result));
-    const auto offset = sizeof(Result) + sizeof(PreviewSize);
-    if (dimensions.width == 0 || dimensions.width > 320 || dimensions.height == 0 || dimensions.height > 240
-        || static_cast<size_t>(dimensions.width) * dimensions.height != body.size() - offset)
+    const auto meta = readValue<VisionMeta>(body.data(),body.size(),sizeof(Result));
+    const auto start = sizeof(Result)+sizeof(meta);
+    const auto offset = start+meta.count*sizeof(Detection);
+    if (!meta.previewWidth || meta.previewWidth > 320 || !meta.previewHeight || meta.previewHeight > 240
+        || meta.count > MAX_BOXES || offset+meta.previewWidth*meta.previewHeight != body.size())
         throw std::runtime_error("invalid vision preview");
-    constexpr char hex[] = "0123456789abcdef";
-    out << ",\"thumbnail\":{\"w\":" << dimensions.width << ",\"h\":" << dimensions.height << ",\"gray_hex\":\"";
-    for (size_t index = offset; index < body.size(); ++index)
+    out << ",\"model\":" << (meta.modelEnabled ? "\"NanoDet\"" : "null")
+        << ",\"image_w\":" << meta.width << ",\"image_h\":" << meta.height << ",\"detections\":[";
+    for (size_t i = 0; i < meta.count; ++i)
     {
-        const auto color = body[index];
-        out << hex[color >> 4] << hex[color & 15];
+        if (i) out << ',';
+        const auto d = readValue<Detection>(body.data(),body.size(),start+i*sizeof(Detection));
+        out << "{\"class\":\"" << labelName(d.label) << "\",\"score\":"; number(out,d.score);
+        out << ",\"left\":"; number(out,d.left);
+        out << ",\"top\":"; number(out,d.top);
+        out << ",\"right\":"; number(out,d.right);
+        out << ",\"bottom\":"; number(out,d.bottom);
+        out << '}';
     }
+    constexpr char hex[] = "0123456789abcdef";
+    out << "],\"thumbnail\":{\"w\":" << meta.previewWidth << ",\"h\":" << meta.previewHeight << ",\"gray_hex\":\"";
+    for (size_t i = offset; i < body.size(); ++i)
+        out << hex[body[i] >> 4] << hex[body[i] & 15];
     out << "\"}";
+}
+
+void tracks(std::ostream& out, const std::vector<unsigned char>& body)
+{
+    const auto meta = readValue<TrackMeta>(body.data(),body.size());
+    out << ",\"flags\":" << meta.flags << ",\"pose_valid\":" << (meta.flags & SYNC_POSE ? "true" : "false")
+        << ",\"camera_us\":" << meta.cameraUs << ",\"radar_us\":" << meta.radarUs
+        << ",\"pose_before_us\":" << meta.poseBeforeUs << ",\"pose_after_us\":" << meta.poseAfterUs
+        << ",\"speed\":";
+    if (meta.flags & SYNC_POSE) number(out,meta.ego.speed); else out << "null";
+    out << ",\"objects\":[";
+    bool first = true;
+    for (const auto& item : readTracks(body.data(),body.size(),meta))
+    {
+        if (!first) out << ',';
+        first = false;
+        box(out,item.box);
+        out << ",\"id\":" << item.id << ",\"class\":\"" << labelName(item.label)
+            << "\",\"hits\":" << item.hits << ",\"flags\":" << item.flags
+            << ",\"score\":";
+        if (item.flags & TRACK_CAMERA) number(out,item.score); else out << "null";
+        out << ",\"radial_mps\":";
+        if (item.flags & TRACK_DOPPLER) number(out,item.radarValue); else out << "null";
+        out << ",\"radar_power\":";
+        if ((item.flags & TRACK_RADAR) && !(item.flags & TRACK_DOPPLER)) number(out,item.radarValue); else out << "null";
+        out << ",\"vx_mps\":";
+        if (item.flags & TRACK_VELOCITY) number(out,item.vx); else out << "null";
+        out << ",\"vy_mps\":";
+        if (item.flags & TRACK_VELOCITY) number(out,item.vy); else out << "null";
+        out << '}';
+    }
+    out << ']';
 }
 } // namespace
 
@@ -188,7 +164,7 @@ void SceneSink::flush()
     const auto temp = path_ + ".partial";
     std::ostringstream out;
     out.imbue(std::locale::classic());
-    out << std::setprecision(12) << "{\"observer_pid\":" << ::getpid() << ",\"streams\":{";
+    out << std::setprecision(12) << "{\"schema\":2,\"observer_pid\":" << ::getpid() << ",\"streams\":{";
     bool first = true;
     for (const auto& item : frames_)
     {
@@ -199,7 +175,7 @@ void SceneSink::flush()
         out << '"' << name(type) << "\":{\"seq\":" << entry.sequence << ",\"utc_us\":" << entry.utc;
         if (type == Kind::Pose)
         {
-            const auto pose = copy<Vehicle>(entry.body);
+            const auto pose = readValue<Vehicle>(entry.body.data(),entry.body.size());
             const char* keys[] = {"x","y","z","speed","yaw"};
             const std::array<double,5> values{pose.x,pose.y,pose.z,pose.speed,pose.yaw};
             for (size_t i = 0; i < values.size(); ++i)
@@ -208,21 +184,30 @@ void SceneSink::flush()
                 number(out,values[i]);
             }
         }
+        else if (type == Kind::Tracks)
+        {
+            tracks(out,entry.body);
+        }
         else
         {
-            const auto result = copy<Result>(entry.body);
+            const auto result = readValue<Result>(entry.body.data(),entry.body.size());
             out << ",\"count\":" << result.count << ",\"a\":";
             number(out,result.a); out << ",\"b\":";
             number(out,result.b); out << ",\"c\":";
             number(out,result.c);
             if (type == Kind::RadarResult)
+            {
                 out << ",\"radial_velocity\":" << (entry.format == RADAR_CLOUD_MAGIC ? "true" : "false");
-            if (type == Kind::RadarResult || type == Kind::Cloud)
-                geometry(out,entry.body);
-            if (type == Kind::Cloud && entry.format == CLOUD_HEIGHT_MAGIC)
-                obstacles(out,entry.body);
-            if (type == Kind::Vision)
-                preview(out,entry.body);
+                geometry(out,entry.body,sizeof(Result),entry.body.size());
+            }
+            if (type == Kind::Cloud) cloud(out,entry.body);
+            if (type == Kind::Vision) preview(out,entry.body);
+            if (type == Kind::Decision)
+            {
+                const auto decision = readValue<Decision>(entry.body.data(),entry.body.size());
+                out << ",\"track_id\":" << decision.trackId << ",\"ttc_s\":";
+                if (result.c >= 0) number(out,result.c); else out << "null";
+            }
         }
         out << '}';
     }
@@ -235,10 +220,18 @@ void SceneSink::flush()
         throw std::runtime_error("could not persist scene subscriber snapshot");
     const auto slash = path_.find_last_of('/');
     const auto directory = slash == std::string::npos ? std::string{} : path_.substr(0,slash+1);
-    std::ofstream timeline(directory+"scene-history.jsonl",std::ios::app);
+    std::ofstream timeline(directory+"scene-history.jsonl",std::ios::binary|std::ios::ate|std::ios::app);
+    const auto offset=timeline.tellp();
     timeline << row;
+    timeline.close();
     if (!timeline)
         throw std::runtime_error("could not append scene subscriber timeline");
+    uint64_t utc=0;
+    for (const auto& entry:frames_) utc=std::max(utc,entry.second.utc);
+    std::ofstream index(directory+"scene-history.index",std::ios::app);
+    index << utc << '\t' << offset << '\n';
+    index.close();
+    if (!index) throw std::runtime_error("could not index scene subscriber timeline");
     lastSnapshot_ = ns();
     dirty_=false;
 }

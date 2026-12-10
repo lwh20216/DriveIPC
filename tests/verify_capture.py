@@ -3,41 +3,40 @@
 import argparse
 from collections import defaultdict, Counter
 from pathlib import Path
-import struct
-import zlib
+import sys
 
-HEADER = struct.Struct("<IIQQQII")
-TYPES = ["camera", "lidar", "radar", "state"]
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]/"tools"))
+from capture import read_capture
 
 
 def verify(capture, manifest, loops):
     indexed = defaultdict(list)
     for item in manifest.read_text().splitlines():
-        stamp, stream, relative = item.split("\t")
-        indexed[stream].append((int(stamp), manifest.parent / relative))
+        stamp, stream, relative, *region = item.split("\t")
+        indexed[stream].append((int(stamp), manifest.parent / relative, region))
+    stamps = [stamp for frames in indexed.values() for stamp, _, _ in frames]
+    period = max(stamps)-min(stamps)+750000
     found = Counter()
-    seen = set()
-    with capture.open("rb") as handle:
-        if handle.read(8) != b"DRVLOG01":
-            raise ValueError("bad recording magic")
-        while block := handle.read(HEADER.size):
-            if len(block) != HEADER.size:
-                raise ValueError("truncated header")
-            magic, kind, seq, utc, sent, length, _ = HEADER.unpack(block)
-            assert magic == 0x44524956 and kind < 4 and sent > 0 and 0 < length <= 14*1024*1024
-            stream = TYPES[kind]
-            data = handle.read(length)
-            checksum = handle.read(4)
-            if len(data) != length or len(checksum) != 4:
-                raise ValueError(f"truncated capture at {stream}/{seq}")
-            crc, = struct.unpack("<I", checksum)
-            assert len(data) == length and zlib.crc32(data) == crc
-            assert 1 <= seq <= len(indexed[stream]) * loops and (stream, seq) not in seen
-            stamp, origin = indexed[stream][(seq-1) % len(indexed[stream])]
-            assert stamp == utc and data == origin.read_bytes(), (seq, stream)
-            seen.add((stream, seq))
-            found[stream] += 1
-    assert found == Counter({stream: len(items)*loops for stream, items in indexed.items()}), found
+    wrapped = []
+
+    def check(stream, seq, utc, flags, data):
+        count = len(indexed[stream])
+        assert 1 <= seq <= count*loops
+        times, origin, region = indexed[stream][(seq-1)%count]
+        with origin.open("rb") as source:
+            if region: source.seek(int(region[0]))
+            target = source.read(int(region[1])) if region else source.read()
+        assert data == target, (seq,stream)
+        wrapped.append((utc, times, (seq-1)//count))
+        found[stream] += 1
+
+    magic, calibration = read_capture(capture,check)
+    assert all(stamp == original+(cycle*period if magic == b"DRVLOG02" else 0)
+               for stamp,original,cycle in wrapped)
+    meta = manifest.parent/"calibration.txt"
+    if magic == b"DRVLOG02":
+        assert calibration == (meta.read_bytes() if meta.exists() else b"")
+    assert found == Counter({stream: len(items)*loops for stream,items in indexed.items()}), found
     return dict(found)
 
 

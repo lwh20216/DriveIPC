@@ -335,7 +335,7 @@ void test(const std::string& method,const Options& opts)
     const auto lag=opts.number("slow-ms",0,0,1000)*1000000ULL;
     const auto path=opts.get("output");
     require(!path.empty(),"continuous test needs --output");
-    const auto source=recordedWorkload(opts.get("manifest"),Kind::Lidar);
+    const auto source=recordedWorkload(opts.get("manifest"),opts.get("capture"),Kind::Lidar);
     require(source.frames.size()>1,"continuous test needs at least two recorded LiDAR frames");
     Mapping completion(sizeof(std::atomic<bool>));
     auto& finished=*new(completion.address()) std::atomic<bool>(false);
@@ -416,7 +416,7 @@ int main(int argc,char** argv)
 {
     try
     {
-        require(argc>1,"drive-continuous <shm|iceoryx> --manifest FILE --output DIR");
+        require(argc>1,"drive-continuous <shm|iceoryx> --manifest FILE|--capture FILE --output DIR");
         test(argv[1],drive::Options(argc,argv));
         return 0;
     }
