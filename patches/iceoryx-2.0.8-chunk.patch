@@ -1,0 +1,368 @@
+diff --git a/iceoryx_meta/CMakeLists.txt b/iceoryx_meta/CMakeLists.txt
+index c9aec6e00..f63e23ab4 100644
+--- a/iceoryx_meta/CMakeLists.txt
++++ b/iceoryx_meta/CMakeLists.txt
+@@ -15,7 +15,10 @@
+ #
+ # SPDX-License-Identifier: Apache-2.0
+ cmake_minimum_required(VERSION 3.16)
+-project(iceoryx_meta)
++# Modified for DriveIPC: keep the versioned include prefix stable on reconfigure.
++# Both hoofs and posh construct their install paths from CMAKE_PROJECT_VERSION.
++file(STRINGS "${CMAKE_CURRENT_SOURCE_DIR}/../VERSION" IOX_META_VERSION LIMIT_COUNT 1)
++project(iceoryx_meta VERSION ${IOX_META_VERSION})
+
+ if(NOT CMAKE_BUILD_TYPE)
+   set(CMAKE_BUILD_TYPE Release)
+diff --git a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_distributor.inl b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_distributor.inl
+index ff1955494..1d6424dca 100644
+--- a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_distributor.inl
++++ b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_distributor.inl
+@@ -14,11 +14,14 @@
+ // limitations under the License.
+ //
+ // SPDX-License-Identifier: Apache-2.0
++// Modified for DriveIPC: transfer existing chunk ownership through the data path.
+ #ifndef IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_DISTRIBUTOR_INL
+ #define IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_DISTRIBUTOR_INL
+
+ #include "iceoryx_posh/internal/popo/building_blocks/chunk_distributor.hpp"
+
++#include <utility>
++
+ namespace iox
+ {
+ namespace popo
+@@ -209,7 +212,7 @@ inline uint64_t ChunkDistributor<ChunkDistributorDataType>::deliverToAllStoredQu
+         }
+     }
+
+-    addToHistoryWithoutDelivery(chunk);
++    addToHistoryWithoutDelivery(std::move(chunk));
+
+     return numberOfQueuesTheChunkWasDeliveredTo;
+ }
+@@ -222,7 +225,7 @@ template <typename ChunkDistributorDataType>
+ inline bool ChunkDistributor<ChunkDistributorDataType>::pushToQueue(cxx::not_null<ChunkQueueData_t* const> queue,
+                                                                     mepoo::SharedChunk chunk) noexcept
+ {
+-    return ChunkQueuePusher_t(queue).push(chunk);
++    return ChunkQueuePusher_t(queue).push(std::move(chunk));
+ }
+
+ template <typename ChunkDistributorDataType>
+@@ -295,10 +298,10 @@ ChunkDistributor<ChunkDistributorDataType>::getQueueIndex(const cxx::UniqueId un
+ template <typename ChunkDistributorDataType>
+ inline void ChunkDistributor<ChunkDistributorDataType>::addToHistoryWithoutDelivery(mepoo::SharedChunk chunk) noexcept
+ {
+-    typename MemberType_t::LockGuard_t lock(*getMembers());
+-
++    // Capacity is immutable. Publishers without history need no second distributor lock.
+     if (0u < getMembers()->m_historyCapacity)
+     {
++        typename MemberType_t::LockGuard_t lock(*getMembers());
+         if (getMembers()->m_history.size() >= getMembers()->m_historyCapacity)
+         {
+             auto chunkToRemove = getMembers()->m_history.begin();
+@@ -307,7 +310,7 @@ inline void ChunkDistributor<ChunkDistributorDataType>::addToHistoryWithoutDeliv
+             getMembers()->m_history.erase(chunkToRemove);
+         }
+         // PRQA S 3804 1 # we ensured that there is space in the history, so return value can be ignored
+-        getMembers()->m_history.push_back(chunk); // PRQA S 3804
++        getMembers()->m_history.emplace_back(std::move(chunk)); // PRQA S 3804
+     }
+ }
+
+diff --git a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_queue_popper.inl b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_queue_popper.inl
+index 24d2125a4..bd6844a87 100644
+--- a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_queue_popper.inl
++++ b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_queue_popper.inl
+@@ -14,11 +14,14 @@
+ // limitations under the License.
+ //
+ // SPDX-License-Identifier: Apache-2.0
++// Modified for DriveIPC: transfer existing chunk ownership through the data path.
+ #ifndef IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_QUEUE_POPPER_INL
+ #define IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_QUEUE_POPPER_INL
+
+ #include "iceoryx_posh/internal/log/posh_logging.hpp"
+
++#include <utility>
++
+ namespace iox
+ {
+ namespace popo
+@@ -64,7 +67,7 @@ inline cxx::optional<mepoo::SharedChunk> ChunkQueuePopper<ChunkQueueDataType>::t
+                          ErrorLevel::SEVERE);
+             return cxx::nullopt_t();
+         }
+-        return cxx::make_optional<mepoo::SharedChunk>(chunk);
++        return cxx::make_optional<mepoo::SharedChunk>(std::move(chunk));
+     }
+     else
+     {
+diff --git a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_queue_pusher.inl b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_queue_pusher.inl
+index 3798e4c5e..3ef30ce1b 100644
+--- a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_queue_pusher.inl
++++ b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_queue_pusher.inl
+@@ -14,9 +14,11 @@
+ // limitations under the License.
+ //
+ // SPDX-License-Identifier: Apache-2.0
++// Modified for DriveIPC: transfer existing chunk ownership through the data path.
+ #ifndef IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_QUEUE_PUSHER_INL
+ #define IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_QUEUE_PUSHER_INL
+
++#include <utility>
+
+ namespace iox
+ {
+@@ -46,7 +48,7 @@ ChunkQueuePusher<ChunkQueueDataType>::getMembers() noexcept
+ template <typename ChunkQueueDataType>
+ inline bool ChunkQueuePusher<ChunkQueueDataType>::push(mepoo::SharedChunk chunk) noexcept
+ {
+-    auto pushRet = getMembers()->m_queue.push(chunk);
++    auto pushRet = getMembers()->m_queue.push(std::move(chunk));
+     bool hasQueueOverflow = false;
+
+     // drop the chunk if one is returned by an overflow
+diff --git a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_receiver.inl b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_receiver.inl
+index fff6d2ff1..7b31b2d09 100644
+--- a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_receiver.inl
++++ b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_receiver.inl
+@@ -14,12 +14,15 @@
+ // limitations under the License.
+ //
+ // SPDX-License-Identifier: Apache-2.0
++// Modified for DriveIPC: transfer existing chunk ownership through the data path.
+ #ifndef IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_RECEIVER_INL
+ #define IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_RECEIVER_INL
+
+ #include "iceoryx_hoofs/error_handling/error_handling.hpp"
+ #include "iceoryx_posh/internal/log/posh_logging.hpp"
+
++#include <utility>
++
+ namespace iox
+ {
+ namespace popo
+@@ -78,20 +81,14 @@ ChunkReceiver<ChunkReceiverDataType>::tryGet() noexcept
+
+     if (popRet.has_value())
+     {
+-        auto sharedChunk = *popRet;
+-
+-        // if the application holds too many chunks, don't provide more
+-        if (getMembers()->m_chunksInUse.insert(sharedChunk))
+-        {
+-            return cxx::success<const mepoo::ChunkHeader*>(
+-                const_cast<const mepoo::ChunkHeader*>(sharedChunk.getChunkHeader()));
+-        }
+-        else
++        // Transfer the queue's reference to the in-use list. Only expose the header after
++        // insertion succeeds; a full list releases the incoming reference on return.
++        const auto* const header = popRet->getChunkHeader();
++        if (getMembers()->m_chunksInUse.insert(std::move(*popRet)))
+         {
+-            // release the chunk
+-            sharedChunk = nullptr;
+-            return cxx::error<ChunkReceiveResult>(ChunkReceiveResult::TOO_MANY_CHUNKS_HELD_IN_PARALLEL);
++            return cxx::success<const mepoo::ChunkHeader*>(header);
+         }
++        return cxx::error<ChunkReceiveResult>(ChunkReceiveResult::TOO_MANY_CHUNKS_HELD_IN_PARALLEL);
+     }
+     return cxx::error<ChunkReceiveResult>(ChunkReceiveResult::NO_CHUNK_AVAILABLE);
+ }
+diff --git a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_sender.inl b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_sender.inl
+index bfb57adaf..c202a18e5 100644
+--- a/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_sender.inl
++++ b/iceoryx_posh/include/iceoryx_posh/internal/popo/building_blocks/chunk_sender.inl
+@@ -15,11 +15,14 @@
+ // limitations under the License.
+ //
+ // SPDX-License-Identifier: Apache-2.0
++// Modified for DriveIPC: transfer existing chunk ownership through the data path.
+ #ifndef IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_SENDER_INL
+ #define IOX_POSH_POPO_BUILDING_BLOCKS_CHUNK_SENDER_INL
+
+ #include "iceoryx_posh/internal/popo/building_blocks/chunk_sender.hpp"
+
++#include <utility>
++
+ namespace iox
+ {
+ namespace cxx
+@@ -123,8 +126,7 @@ ChunkSender<ChunkSenderDataType>::tryAllocate(const UniquePortId originId,
+
+     if (lastChunkChunkHeader && (lastChunkChunkHeader->chunkSize() >= requiredChunkSize))
+     {
+-        auto sharedChunk = lastChunkUnmanaged.cloneToSharedChunk();
+-        if (getMembers()->m_chunksInUse.insert(sharedChunk))
++        if (getMembers()->m_chunksInUse.insert(lastChunkUnmanaged.cloneToSharedChunk()))
+         {
+             auto chunkSize = lastChunkChunkHeader->chunkSize();
+             lastChunkChunkHeader->~ChunkHeader();
+@@ -147,17 +149,16 @@ ChunkSender<ChunkSenderDataType>::tryAllocate(const UniquePortId originId,
+         {
+             auto& chunk = getChunkResult.value();
+
+-            // if the application allocated too much chunks, return no more chunks
+-            if (getMembers()->m_chunksInUse.insert(chunk))
++            // A successful insert keeps the header alive. On failure the parameter releases the loan.
++            auto* const header = chunk.getChunkHeader();
++            if (getMembers()->m_chunksInUse.insert(std::move(chunk)))
+             {
+                 // END of critical section
+-                chunk.getChunkHeader()->setOriginId(originId);
+-                return cxx::success<mepoo::ChunkHeader*>(chunk.getChunkHeader());
++                header->setOriginId(originId);
++                return cxx::success<mepoo::ChunkHeader*>(header);
+             }
+             else
+             {
+-                // release the allocated chunk
+-                chunk = nullptr;
+                 return cxx::error<AllocationError>(AllocationError::TOO_MANY_CHUNKS_ALLOCATED_IN_PARALLEL);
+             }
+         }
+@@ -191,7 +192,7 @@ inline uint64_t ChunkSender<ChunkSenderDataType>::send(mepoo::ChunkHeader* const
+         numberOfReceiverTheChunkWasDelivered = this->deliverToAllStoredQueues(chunk);
+
+         getMembers()->m_lastChunkUnmanaged.releaseToSharedChunk();
+-        getMembers()->m_lastChunkUnmanaged = chunk;
++        getMembers()->m_lastChunkUnmanaged = std::move(chunk);
+     }
+     // END of critical section
+
+@@ -210,7 +211,7 @@ inline bool ChunkSender<ChunkSenderDataType>::sendToQueue(mepoo::ChunkHeader* co
+         auto deliveryResult = this->deliverToQueue(uniqueQueueId, lastKnownQueueIndex, chunk);
+
+         getMembers()->m_lastChunkUnmanaged.releaseToSharedChunk();
+-        getMembers()->m_lastChunkUnmanaged = chunk;
++        getMembers()->m_lastChunkUnmanaged = std::move(chunk);
+
+         return !deliveryResult.has_error();
+     }
+@@ -229,7 +230,7 @@ inline void ChunkSender<ChunkSenderDataType>::pushToHistory(mepoo::ChunkHeader*
+         this->addToHistoryWithoutDelivery(chunk);
+
+         getMembers()->m_lastChunkUnmanaged.releaseToSharedChunk();
+-        getMembers()->m_lastChunkUnmanaged = chunk;
++        getMembers()->m_lastChunkUnmanaged = std::move(chunk);
+     }
+     // END of critical section
+ }
+diff --git a/iceoryx_posh/include/iceoryx_posh/internal/popo/used_chunk_list.inl b/iceoryx_posh/include/iceoryx_posh/internal/popo/used_chunk_list.inl
+index eb867880c..c61f549af 100644
+--- a/iceoryx_posh/include/iceoryx_posh/internal/popo/used_chunk_list.inl
++++ b/iceoryx_posh/include/iceoryx_posh/internal/popo/used_chunk_list.inl
+@@ -14,10 +14,13 @@
+ // limitations under the License.
+ //
+ // SPDX-License-Identifier: Apache-2.0
++// Modified for DriveIPC: transfer existing chunk ownership through the data path.
+
+ #ifndef IOX_POSH_POPO_USED_CHUNK_LIST_INL
+ #define IOX_POSH_POPO_USED_CHUNK_LIST_INL
+
++#include <utility>
++
+ namespace iox
+ {
+ namespace popo
+@@ -48,7 +51,7 @@ bool UsedChunkList<Capacity>::insert(mepoo::SharedChunk chunk) noexcept
+         m_listIndices[m_freeListHead] = m_usedListHead;
+         m_usedListHead = m_freeListHead;
+
+-        m_listData[m_usedListHead] = DataElement_t(chunk);
++        m_listData[m_usedListHead] = DataElement_t(std::move(chunk));
+
+         // set freeListHead to the next free entry
+         m_freeListHead = nextFree;
+diff --git a/iceoryx_posh/test/moduletests/test_popo_chunk_receiver.cpp b/iceoryx_posh/test/moduletests/test_popo_chunk_receiver.cpp
+index 8a0d3abd1..9b73c12ff 100644
+--- a/iceoryx_posh/test/moduletests/test_popo_chunk_receiver.cpp
++++ b/iceoryx_posh/test/moduletests/test_popo_chunk_receiver.cpp
+@@ -14,6 +14,7 @@
+ // limitations under the License.
+ //
+ // SPDX-License-Identifier: Apache-2.0
++// Modified for DriveIPC: check the pool after rejecting a sample.
+
+ #include "iceoryx_hoofs/error_handling/error_handling.hpp"
+ #include "iceoryx_hoofs/internal/posix_wrapper/shared_memory_object/allocator.hpp"
+@@ -173,15 +174,17 @@ TEST_F(ChunkReceiver_test, getTooMuchWithoutRelease)
+         ASSERT_FALSE(maybeChunkHeader.has_error());
+     }
+
+-    // but now it breaks
+-    auto sharedChunk = getChunkFromMemoryManager();
+-    EXPECT_TRUE(sharedChunk);
+-
+-    m_chunkQueuePusher.push(sharedChunk);
++    // Only the queue owns this sample. A rejected take must immediately return it.
++    const auto held = m_memoryManager.getMemPoolInfo(0).m_usedChunks;
++    ASSERT_TRUE(m_chunkQueuePusher.push(getChunkFromMemoryManager()));
++    EXPECT_EQ(m_memoryManager.getMemPoolInfo(0).m_usedChunks, held + 1U);
+
+     auto maybeChunkHeader = m_chunkReceiver.tryGet();
+     ASSERT_TRUE(maybeChunkHeader.has_error());
+     EXPECT_THAT(maybeChunkHeader.get_error(), Eq(iox::popo::ChunkReceiveResult::TOO_MANY_CHUNKS_HELD_IN_PARALLEL));
++    EXPECT_EQ(m_memoryManager.getMemPoolInfo(0).m_usedChunks, held);
++    m_chunkReceiver.releaseAll();
++    EXPECT_EQ(m_memoryManager.getMemPoolInfo(0).m_usedChunks, 0U);
+ }
+
+ TEST_F(ChunkReceiver_test, releaseInvalidChunk)
+diff --git a/iceoryx_posh/test/moduletests/test_popo_chunk_sender.cpp b/iceoryx_posh/test/moduletests/test_popo_chunk_sender.cpp
+index 9a5f613de..948c9a4ce 100644
+--- a/iceoryx_posh/test/moduletests/test_popo_chunk_sender.cpp
++++ b/iceoryx_posh/test/moduletests/test_popo_chunk_sender.cpp
+@@ -14,6 +14,7 @@
+ // limitations under the License.
+ //
+ // SPDX-License-Identifier: Apache-2.0
++// Modified for DriveIPC: cover overlapping queue, history and reader lifetimes.
+
+ #include "iceoryx_hoofs/cxx/generic_raii.hpp"
+ #include "iceoryx_hoofs/error_handling/error_handling.hpp"
+@@ -361,6 +362,39 @@ TEST_F(ChunkSender_test, sendOneWithReceiver)
+     }
+ }
+
++TEST_F(ChunkSender_test, LastReaderKeepsChunkAliveAfterSenderAndHistoryCleanup)
++{
++    ::testing::Test::RecordProperty("TEST_ID", "a67ad4fe-0f0d-4379-9c7c-317561c84f5b");
++    ChunkQueueData_t second{iox::popo::QueueFullPolicy::DISCARD_OLDEST_DATA,
++                            iox::cxx::VariantQueueTypes::SoFi_SingleProducerSingleConsumer};
++    auto& sender = m_chunkSenderWithHistory;
++    ASSERT_FALSE(sender.tryAddQueue(&m_chunkQueueData).has_error());
++    ASSERT_FALSE(sender.tryAddQueue(&second).has_error());
++
++    auto loan = sender.tryAllocate(
++        UniquePortId(), sizeof(DummySample), alignof(DummySample), USER_HEADER_SIZE, USER_HEADER_ALIGNMENT);
++    ASSERT_FALSE(loan.has_error());
++    new ((*loan)->userPayload()) DummySample{73U};
++    ASSERT_EQ(sender.send(*loan), 2U);
++    ASSERT_EQ(sender.getHistorySize(), 1U);
++
++    {
++        auto first = iox::popo::ChunkQueuePopper<ChunkQueueData_t>(&m_chunkQueueData).tryPop();
++        ASSERT_TRUE(first.has_value());
++        EXPECT_EQ(first->getChunkHeader(), *loan);
++    }
++    sender.removeAllQueues();
++    sender.releaseAll();
++    EXPECT_EQ(m_memoryManager.getMemPoolInfo(0).m_usedChunks, 1U);
++    {
++        auto last = iox::popo::ChunkQueuePopper<ChunkQueueData_t>(&second).tryPop();
++        ASSERT_TRUE(last.has_value());
++        EXPECT_EQ(last->getChunkHeader(), *loan);
++        EXPECT_EQ(static_cast<const DummySample*>(last->getUserPayload())->dummy, 73U);
++    }
++    EXPECT_EQ(m_memoryManager.getMemPoolInfo(0).m_usedChunks, 0U);
++}
++
+ TEST_F(ChunkSender_test, sendMultipleWithReceiver)
+ {
+     ::testing::Test::RecordProperty("TEST_ID", "07e6a360-f5ae-4cd9-9bee-54b3c31c3390");

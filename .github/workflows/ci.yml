@@ -1,0 +1,40 @@
+name: Linux build and IPC tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      real_data:
+        description: Download and verify the MAN TruckScenes urban preset (~285 MiB)
+        type: boolean
+        default: false
+permissions:
+  contents: read
+jobs:
+  ubuntu:
+    runs-on: ubuntu-24.04
+    strategy:
+      matrix:
+        classic: [upstream, patched]
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake curl ninja-build libacl1-dev libpng-dev libjpeg-dev zlib1g-dev qt6-base-dev
+      - name: Apply the optional Classic patch to a clean source checkout
+        if: matrix.classic == 'patched'
+        run: |
+          git clone --depth 1 --branch v2.0.8 https://github.com/eclipse-iceoryx/iceoryx.git build-deps/modified
+          git -C build-deps/modified apply "$PWD/patches/iceoryx-2.0.8-chunk.patch"
+          echo "ICEORYX_SOURCE=$PWD/build-deps/modified" >> "$GITHUB_ENV"
+      - name: Build DriveIPC and iceoryx Classic
+        run: DRIVE_QT=ON JOBS=2 tools/build.sh
+      - name: Check in-process chunk transfer and cleanup
+        run: cmake --build build --target drive-chunk-bench && build/drive-chunk-bench
+      - name: Exercise transports and recovery
+        run: ctest --test-dir build --output-on-failure
+      - name: Verify real dataset capture
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.real_data }}
+        run: |
+          python3 tools/truckscenes.py data/truckscenes/city-mixed --preset city-mixed
+          python3 tests/integration.py --bin build --roudi "$(cat build/roudi-path.txt)" --manifest "$PWD/data/truckscenes/city-mixed/manifest.tsv"
