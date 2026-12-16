@@ -1,0 +1,218 @@
+{
+  "pool": {
+    "scenario": "pool",
+    "status": "passed",
+    "published": {},
+    "chunk_audit": {
+      "fanout_by_stream": {},
+      "completed_publishes": 0,
+      "takes": 0,
+      "releases": 0,
+      "unreleased_takes": 0,
+      "mismatches": 0,
+      "first_mismatches": []
+    },
+    "loan_failures": 1,
+    "overflow_observations": 0,
+    "pool_recoveries": 1,
+    "publish_call_p95_ns": {},
+    "pool": {
+      "held_chunks": 4,
+      "same_chunk_reused": true,
+      "segment": 2,
+      "offset": 308030800,
+      "observed_peak_used": 4,
+      "last_used": 0
+    },
+    "streams": {}
+  },
+  "reuse": {
+    "scenario": "recovery",
+    "status": "passed",
+    "published": {
+      "stress": 360
+    },
+    "chunk_audit": {
+      "fanout_by_stream": {
+        "stress": 118
+      },
+      "completed_publishes": 360,
+      "takes": 481,
+      "releases": 480,
+      "unreleased_takes": 1,
+      "mismatches": 0,
+      "first_mismatches": []
+    },
+    "loan_failures": 0,
+    "overflow_observations": 113,
+    "pool_recoveries": 0,
+    "publish_call_p95_ns": {
+      "stress": 37550
+    },
+    "recovery": {
+      "first_pid": 40745,
+      "crashed_while_holding": {
+        "sequence": 4,
+        "segment": 2,
+        "offset": 12330208
+      },
+      "exited_ns": 117985176524899,
+      "roudi_removed_runtime": true,
+      "restarted_pid": 40747,
+      "restarted_subscriber_released": true,
+      "unsubscribed_cleanly": true,
+      "reused_by_sequence": 76,
+      "slow_consumer_isolated": true
+    },
+    "streams": {
+      "dynamic-1/stress": {
+        "received": 1,
+        "sent": 360,
+        "missing_sequences": 359,
+        "bytes": 262144,
+        "MiB_s_over_receive_span": null,
+        "avg_ns": 66833.0,
+        "p95_ns": 66833,
+        "p99_ns": 66833,
+        "max_ns": 66833,
+        "handler_p95_ns": null
+      },
+      "dynamic-2/stress": {
+        "received": 4,
+        "sent": 360,
+        "missing_sequences": 356,
+        "bytes": 1048576,
+        "MiB_s_over_receive_span": 11.306311480047276,
+        "avg_ns": 72774.5,
+        "p95_ns": 90818,
+        "p99_ns": 90818,
+        "max_ns": 90818,
+        "handler_p95_ns": 401
+      },
+      "fast/stress": {
+        "received": 360,
+        "sent": 360,
+        "missing_sequences": 0,
+        "bytes": 94371840,
+        "MiB_s_over_receive_span": 11.25019072802456,
+        "avg_ns": 191671.23888888888,
+        "p95_ns": 842246,
+        "p99_ns": 2614336,
+        "max_ns": 4147512,
+        "handler_p95_ns": 270
+      },
+      "slow/stress": {
+        "received": 116,
+        "sent": 360,
+        "missing_sequences": 244,
+        "bytes": 30408704,
+        "MiB_s_over_receive_span": 3.5424578686761996,
+        "avg_ns": 34999829.422413796,
+        "p95_ns": 44201900,
+        "p99_ns": 90199741,
+        "max_ns": 138250180,
+        "handler_p95_ns": 70869133
+      }
+    }
+  },
+  "drop": {
+    "scenario": "stress",
+    "status": "passed",
+    "published": {
+      "stress": 200
+    },
+    "chunk_audit": {
+      "fanout_by_stream": {
+        "stress": 86
+      },
+      "completed_publishes": 200,
+      "takes": 286,
+      "releases": 286,
+      "unreleased_takes": 0,
+      "mismatches": 0,
+      "first_mismatches": []
+    },
+    "loan_failures": 0,
+    "overflow_observations": 79,
+    "pool_recoveries": 0,
+    "publish_call_p95_ns": {
+      "stress": 36354
+    },
+    "streams": {
+      "fast/stress": {
+        "received": 200,
+        "sent": 200,
+        "missing_sequences": 0,
+        "bytes": 52428800,
+        "MiB_s_over_receive_span": 19.99836570541615,
+        "avg_ns": 116379.92,
+        "p95_ns": 202760,
+        "p99_ns": 1393408,
+        "max_ns": 2112505,
+        "handler_p95_ns": 281
+      },
+      "slow/stress": {
+        "received": 86,
+        "sent": 200,
+        "missing_sequences": 114,
+        "bytes": 22544384,
+        "MiB_s_over_receive_span": 8.178101998740559,
+        "avg_ns": 44734864.62790698,
+        "p95_ns": 50180520,
+        "p99_ns": 110988742,
+        "max_ns": 110988742,
+        "handler_p95_ns": 30925805
+      }
+    }
+  },
+  "block": {
+    "scenario": "stress",
+    "status": "passed",
+    "published": {
+      "stress": 200
+    },
+    "chunk_audit": {
+      "fanout_by_stream": {
+        "stress": 200
+      },
+      "completed_publishes": 200,
+      "takes": 400,
+      "releases": 400,
+      "unreleased_takes": 0,
+      "mismatches": 0,
+      "first_mismatches": []
+    },
+    "loan_failures": 0,
+    "overflow_observations": 0,
+    "pool_recoveries": 0,
+    "publish_call_p95_ns": {
+      "stress": 32004296
+    },
+    "streams": {
+      "fast/stress": {
+        "received": 200,
+        "sent": 200,
+        "missing_sequences": 0,
+        "bytes": 52428800,
+        "MiB_s_over_receive_span": 8.245749498700114,
+        "avg_ns": 292384.525,
+        "p95_ns": 1180535,
+        "p99_ns": 3492277,
+        "max_ns": 4855330,
+        "handler_p95_ns": 301
+      },
+      "slow/stress": {
+        "received": 200,
+        "sent": 200,
+        "missing_sequences": 0,
+        "bytes": 52428800,
+        "MiB_s_over_receive_span": 8.042201827019134,
+        "avg_ns": 151681093.24,
+        "p95_ns": 158446926,
+        "p99_ns": 160085515,
+        "max_ns": 160476415,
+        "handler_p95_ns": 31421956
+      }
+    }
+  }
+}

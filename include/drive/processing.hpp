@@ -4,6 +4,7 @@
 #include "drive/scene.hpp"
 #include <algorithm>
 #include <array>
+#include <cstring>
 
 namespace drive
 {
@@ -16,7 +17,7 @@ struct Processed
 };
 
 constexpr uint32_t VISION_FORMAT = 0x31534956;
-constexpr uint32_t CLOUD_FORMAT = 0x32484344;
+constexpr uint32_t CLOUD_FORMAT = 0x33484344;
 constexpr size_t MAX_BOXES = 72;
 
 struct Detection
@@ -36,7 +37,7 @@ struct Box3d
     uint32_t points;
 };
 
-struct CloudMeta { uint32_t cells, boxes; };
+struct CloudMeta { uint32_t points, boxes; };
 
 class VisionDetector
 {
@@ -49,6 +50,9 @@ class VisionDetector
     std::unique_ptr<Impl> model_;
 };
 
+// Roadside detections are displayed in the camera view, never associated with moving tracks.
+inline bool roadside(int label) { return label==9 || label==11; }
+
 inline const char* labelName(int label)
 {
     switch (label)
@@ -59,6 +63,8 @@ inline const char* labelName(int label)
     case 3: return "motorcycle";
     case 5: return "bus";
     case 7: return "truck";
+    case 9: return "traffic_light";
+    case 11: return "stop_sign";
     default: return "obstacle";
     }
 }

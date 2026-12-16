@@ -90,6 +90,24 @@ void emitEnd(iox::popo::UntypedPublisher& publisher, Kind stream, uint64_t seque
     packet.publish();
 }
 
+// Capture only the metadata while the loan is owned. No log I/O between
+// timestamp and publish(), and no dereference of the Chunk after transfer.
+void deliver(Loan& loan,Trace& trace,uint64_t sourceUs,bool result)
+{
+    auto& h=*loan.data();
+    const ChunkStamp stamp(&h);
+    const auto crc=fingerprint(bytes(h),h.bytes);
+    if (result) trace.event("algorithm_crc",h.stream,h.sequence,h.bytes,crc,nullptr,0,h.utcUs);
+    h.sentNs=ns();
+    const Header copy=h;
+    loan.publish();
+    const auto done=ns();
+    trace.message("publish",copy,stamp,crc,copy.sentNs,copy.sentNs);
+    auto original=copy;
+    original.utcUs=sourceUs;
+    trace.message("publish_done",original,stamp,crc,done,done-copy.sentNs);
+}
+
 void publisher(const Options& args, const std::string& session, Trace& log, bool stress)
 {
     const auto stream = kind(args.get("stream", "stress"));
@@ -154,14 +172,16 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
             }
             log.event("loan", stream, seq, f.size, 0, head);
             auto* target = bytes(*head);
-            if (dataset) dataset->read(f, target);
+            if (dataset)
+            {
+                const auto before=ns();
+                dataset->read(f, target);
+                log.event("read_ns",stream,seq,f.size,ns()-before);
+            }
             else std::memset(target, static_cast<int>(seq & 255), f.size);
             head->reserved = f.format;
             fillHeader(*head, stream, seq, stress ? 0 : stamp);
-            const auto sent = head->sentNs;
-            log.event("publish", stream, seq, f.size, sent, head);
-            packet.publish();
-            log.event("publish_done",stream,seq,f.size,ns()-sent,nullptr,0,f.stamp);
+            deliver(packet,log,f.stamp,false);
         }
     }
     if (dataset && running()) emitEnd(publisher,stream,seq,stamp,log);
@@ -194,14 +214,13 @@ void emit(iox::popo::UntypedPublisher& publisher, Kind stream, const Header& inp
         return;
     }
     auto& header = *loan.data();
+    log.event("loan",stream,input.sequence,size,0,&header);
     auto* target = bytes(header);
     std::memcpy(target, &result, sizeof(T));
     if (detailBytes) std::memcpy(target + sizeof(T), detail.data(), detailBytes);
     header.reserved = format;
     fillHeader(header, stream, input.sequence, input.utcUs);
-    log.event("algorithm_crc",stream,header.sequence,header.bytes,fingerprint(target,header.bytes),nullptr,0,header.utcUs);
-    log.event("publish", stream, header.sequence, header.bytes, header.sentNs, &header);
-    loan.publish();
+    deliver(loan,log,input.utcUs,true);
 }
 
 std::string calibration(const Options& args)
@@ -231,6 +250,7 @@ class Logic
             vision_ = std::make_unique<VisionDetector>(args.get("model"),args.number("vision-threads",2,1,8),
                                                        args.real("confidence",0.35,0.05,0.95));
         }
+        if (role_ == "vehicle") output_ = Kind::Pose;
         if (role_ == "cloud") output_ = Kind::Cloud;
         if (role_ == "radar")
         {
@@ -241,7 +261,6 @@ class Logic
         if (role_ == "fusion")
         {
             output_ = Kind::Tracks;
-            poses_ = std::make_unique<iox::popo::UntypedPublisher>(topic(session,Kind::Pose),options);
             fusion_ = std::make_unique<Fusion>(calibration(args));
         }
         if (role_ == "planning") output_ = Kind::Decision;
@@ -258,16 +277,25 @@ class Logic
         if (role_ == "cloud") processed(h,cloudResult(h));
         if (role_ == "radar") processed(h,radarResult(h,radar_));
         if (scene_) scene_->accept(h);
-        if (fusion_)
+        if (role_ == "vehicle")
         {
-            if (h.stream == Kind::State)
+            const auto pose=unpack<Vehicle>(h);
+            if (!validPose(pose) || !h.utcUs || h.utcUs<=previousUs_)
+                throw std::runtime_error("invalid or unordered vehicle state");
+            // Do not draw a jump across a seek, loop boundary or sampling gap.
+            const auto dt=h.utcUs-previousUs_;
+            Motion sample{pose,0,0,0};
+            if (previousUs_ && dt<=100000)
             {
-                const auto pose = unpack<Vehicle>(h);
-                if (!validPose(pose)) throw std::runtime_error("invalid ego pose");
-                emit(*poses_,Kind::Pose,h,pose,trace_);
+                sample.distance=previous_.distance+std::hypot(pose.x-previous_.pose.x,pose.y-previous_.pose.y);
+                sample.deltaUs=dt;
+                sample.yawRate=std::remainder(pose.yaw-previous_.pose.yaw,6.283185307179586)*1e6/dt;
             }
-            fuse(h);
+            previous_=sample;
+            previousUs_=h.utcUs;
+            emit(*publish_,Kind::Pose,h,sample,trace_);
         }
+        if (fusion_) fuse(h);
         if (role_ == "planning")
         {
             const auto meta = unpack<TrackMeta>(h,true);
@@ -287,7 +315,6 @@ class Logic
     void drained(const Header& h)
     {
         if (publish_) emitEnd(*publish_,output_,h.sequence,h.utcUs,trace_);
-        if (poses_) emitEnd(*poses_,Kind::Pose,h.sequence,h.utcUs,trace_);
         finish();
         std::cout << "DRAINED " << role_ << std::endl;
     }
@@ -320,7 +347,9 @@ class Logic
     std::string role_;
     Trace& trace_;
     Kind output_ = Kind::Stress;
-    std::unique_ptr<iox::popo::UntypedPublisher> publish_, poses_;
+    std::unique_ptr<iox::popo::UntypedPublisher> publish_;
+    Motion previous_{};
+    uint64_t previousUs_=0;
     std::unique_ptr<CaptureWriter> record_;
     std::unique_ptr<SceneSink> scene_;
     std::unique_ptr<VisionDetector> vision_;
@@ -335,7 +364,8 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
     if (role == "vision") streams = {Kind::Camera};
     else if (role == "cloud") streams = {Kind::Lidar};
     else if (role == "radar") streams = {Kind::Radar};
-    else if (role == "fusion") streams = {Kind::State, Kind::Cloud, Kind::RadarResult, Kind::Vision};
+    else if (role == "vehicle") streams = {Kind::State};
+    else if (role == "fusion") streams = {Kind::Pose, Kind::Cloud, Kind::RadarResult, Kind::Vision};
     else if (role == "planning") streams = {Kind::Tracks};
     else if (role == "record") streams = {Kind::Camera, Kind::Lidar, Kind::Radar, Kind::State};
     else if (role == "monitor") streams = {Kind::Camera, Kind::Lidar, Kind::Radar, Kind::State, Kind::Decision};
@@ -349,7 +379,7 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
         auto options=subscribeOptions(args);
         if (role=="record" && stream==Kind::State)
             options.queueCapacity=args.number("state-queue",options.queueCapacity,1,64);
-        if ((role=="fusion" && stream==Kind::State) || (role=="scene" && stream==Kind::Pose))
+        if (stream==Kind::Pose || (stream==Kind::State && role!="record"))
             options.queueCapacity=std::max<uint64_t>(options.queueCapacity,32);
         subscribers.emplace_back(new iox::popo::UntypedSubscriber(topic(session,stream),options));
     }
@@ -385,8 +415,11 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
                 if (!event->doesOriginateFrom(&sub)) continue;
                 auto sample = sub.take();
                 if (sample.has_error()) continue;
-                uint64_t seq = 0;
-                uint32_t length = 0;
+                const auto at=ns();
+                Header copy{};
+                const ChunkStamp stamp(sample.value());
+                uint32_t crc=0;
+                uint64_t processing=0;
                 {
                     Received hold(sub, sample.value());
                     const auto& head = hold.header();
@@ -399,13 +432,15 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
                         if (std::all_of(ended.begin(),ended.end(),[](bool done) { return done; })) logic.drained(head);
                         continue;
                     }
-                    seq = head.sequence;
-                    length = head.bytes;
-                    const auto at = ns();
-                    log.event("take", head.stream, seq, length, at >= head.sentNs ? at - head.sentNs : 0, hold.raw());
+                    copy=head;
+                    crc=fingerprint(bytes(head),head.bytes);
+                    log.message("take",copy,stamp,crc,at,at>=copy.sentNs ? at-copy.sentNs : 0);
+                    const auto begin=ns();
                     logic.consume(head);
+                    processing=ns()-begin;
                 }
-                log.event("release", streams[i], seq, length);
+                // The handle has now released the sample. Only use the local metadata.
+                log.message("release",copy,stamp,crc,ns(),processing);
             }
         }
         logic.afterDispatch();

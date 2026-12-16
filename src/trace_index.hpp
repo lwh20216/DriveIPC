@@ -9,7 +9,7 @@ namespace console
 // An application event, not an iceoryx reference count. All times except utc are monotonic ns.
 struct TraceEvent
 {
-    QString type, node, stream;
+    QString type, node, stream, crc;
     quint64 ns = 0, pid = 0, sequence = 0, bytes = 0, value = 0, segment = 0, offset = 0, utc = 0;
 };
 

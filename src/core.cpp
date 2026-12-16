@@ -192,26 +192,38 @@ uint32_t fingerprint(const void* data, uint32_t length)
 {
     return crc32(0, static_cast<const Bytef*>(data), length);
 }
+ChunkStamp::ChunkStamp(const void* payload) : segment(0), offset(0)
+{
+    if (!payload) return;
+    const iox::rp::BaseRelativePointer pointer(const_cast<void*>(payload));
+    segment=pointer.getId();
+    offset=pointer.getOffset();
+}
+
 Trace::Trace(const std::string& file, std::string node) : node_(std::move(node))
 {
     if (file.empty()) return;
     out_.open(file, std::ios::out);
     if (!out_) throw std::runtime_error("cannot open trace " + file);
-    out_ << "event\tns\tpid\tnode\tstream\tseq\tbytes\tvalue\tsegment\toffset\textra\tutc_us\n";
+    out_ << "event\tns\tpid\tnode\tstream\tseq\tbytes\tvalue\tsegment\toffset\textra\tutc_us\tcrc32\n";
 }
 void Trace::event(const char* e, Kind stream, uint64_t seq, uint32_t size, uint64_t value, const void* payload,
                   double extra, uint64_t utcUs)
 {
     if (!out_.is_open()) return;
-    uint64_t segment = 0, offset = 0;
-    if (payload)
-    {
-        iox::rp::BaseRelativePointer pointer(const_cast<void*>(payload));
-        segment = pointer.getId();
-        offset = pointer.getOffset();
-    }
+    const ChunkStamp stamp(payload);
     out_ << e << '\t' << ns() << '\t' << getpid() << '\t' << node_ << '\t' << name(stream) << '\t' << seq
-         << '\t' << size << '\t' << value << '\t' << segment << '\t' << offset << '\t' << extra << '\t' << utcUs << '\n';
+         << '\t' << size << '\t' << value << '\t' << stamp.segment << '\t' << stamp.offset << '\t' << extra
+         << '\t' << utcUs << "\t\n";
+    out_.flush();
+}
+
+void Trace::message(const char* e,const Header& header,ChunkStamp stamp,uint32_t crc,uint64_t at,uint64_t value)
+{
+    if (!out_.is_open()) return;
+    out_ << e << '\t' << at << '\t' << getpid() << '\t' << node_ << '\t' << name(header.stream)
+         << '\t' << header.sequence << '\t' << header.bytes << '\t' << value
+         << '\t' << stamp.segment << '\t' << stamp.offset << "\t0\t" << header.utcUs << '\t' << crc << '\n';
     out_.flush();
 }
 } // namespace drive

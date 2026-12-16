@@ -23,6 +23,7 @@ bool parse(const QByteArray& line, TraceEvent& event)
     if (event.type != "publish" && event.type != "take" && event.type != "release" && event.type != "loan"
         && event.type != "publish_done" && event.type != "loan_failed" && event.type != "recovered")
         return false;
+    if (fields.size()>=13) event.crc=QString::fromUtf8(fields[12]);
     event.node = QString::fromUtf8(fields[3]);
     event.stream = QString::fromUtf8(fields[4]);
     auto number = [&](int column, quint64& out) {
@@ -154,24 +155,37 @@ const QList<ChunkTrace>& TraceIndex::fanout()
         const auto& pub = it->publish;
         if (e.type == "take")
         {
-            if (!samePayload(e, pub) || e.ns < pub.ns) ambiguous.insert(key);
+            if (!samePayload(e, pub) || e.ns < pub.ns || e.crc!=pub.crc || e.utc!=pub.utc ||
+                e.pid==pub.pid || it->readers.contains(e.pid)) ambiguous.insert(key);
             else it->readers.insert(e.pid, {e, 0});
         }
         else if (e.pid == pub.pid && e.node == pub.node)
         {
             if (e.type == "loan" && e.ns <= pub.ns && samePayload(e, pub)) it->loanNs = e.ns;
-            if (e.type == "publish_done" && e.ns >= pub.ns) it->doneNs = e.ns;
+            if (e.type == "publish_done" && e.ns >= pub.ns)
+            {
+                if (!pub.crc.isEmpty() && (!samePayload(e,pub) || e.crc!=pub.crc || e.value!=e.ns-pub.ns))
+                    ambiguous.insert(key);
+                else it->doneNs = e.ns;
+            }
         }
     }
     // Release is logged after destruction, when the address can no longer be dereferenced.
     for (const auto& e : std::as_const(events_))
     {
         if (e.type != "release") continue;
-        auto it = sent.find({e.stream, e.sequence});
+        const Key key{e.stream, e.sequence};
+        auto it = sent.find(key);
         if (it == sent.end()) continue;
         auto reader = it->readers.find(e.pid);
         if (reader != it->readers.end() && reader->take.node == e.node && reader->take.ns <= e.ns
-            && reader->take.bytes == e.bytes) reader->releaseNs = e.ns;
+            && reader->take.bytes == e.bytes)
+        {
+            if (!reader->take.crc.isEmpty() && (e.crc!=reader->take.crc || e.utc!=reader->take.utc ||
+                                                !samePayload(e,reader->take)))
+                ambiguous.insert(key);
+            else reader->releaseNs = e.ns;
+        }
     }
     for (auto it = sent.cbegin(); it != sent.cend(); ++it)
         if (it->readers.size() >= 2 && !ambiguous.contains(it.key())) matches_.append(it.value());

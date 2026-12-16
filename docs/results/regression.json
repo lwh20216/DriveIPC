@@ -1,0 +1,62 @@
+{
+  "upstream": {
+    "status": "passed",
+    "raw_signature": "c43c04e236d92c8d13fe20d1c22a9b8b65a71449e9d3bf949677070b74b6a7bc",
+    "topics": {
+      "vision": {
+        "samples": 50,
+        "sha256": "991c38b9becb299d9f4d8ed2cd36eb27b120970f93fbf56895e3b5027da1e8da"
+      },
+      "cloud": {
+        "samples": 48,
+        "sha256": "0ef01759fc9db16aea19233e5cd99031046d679fb1f5a88a08971533e38c3bf7"
+      },
+      "radar_summary": {
+        "samples": 20,
+        "sha256": "d165e72f82430fdafaec0e9ce655c70fc2aaa55281affb538220913ad0eff011"
+      },
+      "pose": {
+        "samples": 1001,
+        "sha256": "ce4c58457556ba0dc5edbc2aeaa468e0f2b8f82ce21ef067f8607589f965f938"
+      },
+      "tracks": {
+        "samples": 48,
+        "sha256": "48338729ee0321e5ca4fe66cddfada4811f7d743988f4ba25709b4c0ac38c2fb"
+      },
+      "decision": {
+        "samples": 48,
+        "sha256": "caeaa19cc38a645138cf8ae1acf7933edad5b607ce73a5c76e88e1178d87d374"
+      }
+    }
+  },
+  "patched": {
+    "status": "passed",
+    "raw_signature": "c43c04e236d92c8d13fe20d1c22a9b8b65a71449e9d3bf949677070b74b6a7bc",
+    "topics": {
+      "vision": {
+        "samples": 50,
+        "sha256": "991c38b9becb299d9f4d8ed2cd36eb27b120970f93fbf56895e3b5027da1e8da"
+      },
+      "cloud": {
+        "samples": 48,
+        "sha256": "0ef01759fc9db16aea19233e5cd99031046d679fb1f5a88a08971533e38c3bf7"
+      },
+      "radar_summary": {
+        "samples": 20,
+        "sha256": "d165e72f82430fdafaec0e9ce655c70fc2aaa55281affb538220913ad0eff011"
+      },
+      "pose": {
+        "samples": 1001,
+        "sha256": "ce4c58457556ba0dc5edbc2aeaa468e0f2b8f82ce21ef067f8607589f965f938"
+      },
+      "tracks": {
+        "samples": 48,
+        "sha256": "48338729ee0321e5ca4fe66cddfada4811f7d743988f4ba25709b4c0ac38c2fb"
+      },
+      "decision": {
+        "samples": 48,
+        "sha256": "caeaa19cc38a645138cf8ae1acf7933edad5b607ce73a5c76e88e1178d87d374"
+      }
+    }
+  }
+}

@@ -3,7 +3,6 @@
 import argparse
 import csv
 import json
-import math
 from pathlib import Path
 import subprocess
 import struct
@@ -11,7 +10,8 @@ import sys
 import tempfile
 import time
 import zlib
-from verify_capture import verify
+from verify_capture import verify, verify_pipeline
+from run import stats
 
 ROOT = Path(__file__).resolve().parent.parent
 
@@ -32,6 +32,8 @@ def fixture(directory):
 
     png = (b"\x89PNG\r\n\x1a\n"+png_chunk(b"IHDR",struct.pack(">2I5B",32,16,8,0,0,0,0))
            +png_chunk(b"IDAT",zlib.compress((b"\0"+bytes(range(32)))*16))+png_chunk(b"IEND",b""))
+    (directory/"calibration.txt").write_text(
+        "DVCAL02 120 120 16 8 0 0 1 -1 0 0 0 -1 0 0 0 1.5 1 0 0 0 -1 0 0 0 -1 0 0 2")
     packed = directory/"states.bin"
     with packed.open("wb") as handle:
         for i,stamp in enumerate(range(0,801000,10000)):
@@ -45,7 +47,16 @@ def fixture(directory):
         write(stamp,"lidar",ground+obstacle)
         write(stamp+30000,"camera",png)
         radar_x = 17-(stamp+20000)/1e5
-        write(stamp+20000,"radar",b"DCR1"+struct.pack("<I8f",1,radar_x,0,.8,-10,0,0,25,-10))
+        rays = bytearray(400*6860)
+        for i in range(400):
+            struct.pack_into("<QHB",rays,i*6860+1,origin+stamp+20000,i*14,255 if i%2==0 else 0)
+        rays[1+11+int((radar_x+.31)/.04381)] = 240
+        rays[1+11+100*6860+int((20+.31)/.04381)] = 235  # +90 degrees -> right after extrinsics
+        rays[1+11+201*6860+int((23+.31)/.04381)] = 230  # down-chirp
+        rays[1+11+20] = 255  # near-field return
+        polar = (b"\x89PNG\r\n\x1a\n"+png_chunk(b"IHDR",struct.pack(">2I5B",6859,400,8,0,0,0,0))
+                 +png_chunk(b"IDAT",zlib.compress(rays))+png_chunk(b"IEND",b""))
+        write(stamp+20000,"radar",polar)
     manifest = directory/"manifest.tsv"
     manifest.write_text("".join("\t".join(map(str,row))+"\n" for row in sorted(events)))
     return manifest
@@ -69,7 +80,10 @@ def check_fanout(directory):
     for role in ("record", "cloud", "monitor"):
         sub = events(role)
         take, release = sub["take"], sub["release"]
-        assert address(take) == address(sent)
+        assert address(take) == address(sent) == address(release)
+        assert take["crc32"] == sent["crc32"] == release["crc32"] != ""
+        assert take["utc_us"] == sent["utc_us"]
+        assert int(take["value"]) == int(take["ns"])-int(sent["ns"])
         assert int(sent["ns"]) <= int(take["ns"]) <= int(release["ns"])
         assert take["pid"] == release["pid"] and take["pid"] not in pids
         pids.add(take["pid"])
@@ -149,11 +163,38 @@ def main():
         packet = conventional/"capture.drive"
         counts = verify(packet,local_manifest,1)
         check_fanout(conventional)
-        assert json_file(conventional)["status"] == "passed"
+        report=json_file(conventional)
+        assert report["status"]=="passed" and report["chunk_audit"]["mismatches"]==0
+        assert report["chunk_audit"]["completed_publishes"] == sum(report["published"].values())
+        assert report["chunk_audit"]["takes"]==report["chunk_audit"]["releases"]>0
+        assert report["chunk_audit"]["fanout_by_stream"]["lidar"]==counts["lidar"]
+        assert "vehicle/state" in report["streams"] and "fusion/pose" in report["streams"]
+        assert report["read_p95_ns"]["lidar"] and report["streams"]["cloud/lidar"]["handler_p95_ns"]
+        # Modify a copy of a receiver trace. A bad CRC must invalidate fanout
+        # even when all addresses still match.
+        tampered=output/"bad-crc"
+        tampered.mkdir()
+        for name in ("pub-lidar","cloud","monitor"):
+            path=conventional/f"trace-{name}.tsv"
+            lines=[line for line in path.read_text().splitlines() if line.startswith("event") or "\tlidar\t" in line]
+            if name=="monitor":
+                index=next(i for i,row in enumerate(lines) if row.startswith("take\t") and "\tlidar\t1\t" in row)
+                lines[index]=lines[index].rsplit("\t",1)[0]+"\t123"
+            (tampered/path.name).write_text("\n".join(lines)+"\n")
+        bad=stats(tampered)
+        assert ["lidar","1"] in [list(k) for k in bad["chunk_audit"]["first_mismatches"]]
+        assert bad["chunk_audit"]["fanout_by_stream"]["lidar"]==counts["lidar"]-1
         result = json.loads((conventional/"scene.json").read_text())["streams"]
         tracked = result["tracks"]
         assert tracked["pose_valid"] and 0 < tracked["radar_us"]-tracked["utc_us"] < 55001
-        target = next(item for item in tracked["objects"] if item["radial_mps"] == -10)
+        target = next(item for item in tracked["objects"] if item["radar_power"] is not None)
+        assert abs(target["radar_power"]-240/255)<1e-5 and "radial_mps" not in target
+        peaks = result["radar_summary"]["points"]
+        assert len(peaks)==3 and abs(peaks[1][0])<.01 and abs(peaks[1][1]+20)<.03
+        assert peaks[2][0]<-22 and abs(peaks[2][3]-230/255)<1e-5
+        assert result["pose"]["distance_m"]==8 and len(result["pose"]["history"])>1
+        assert result["cloud"]["point_format"]=="xyzi" and result["cloud"]["valid_points"]>0
+        assert all(len(point)==4 for point in result["cloud"]["points"])
         assert target["id"] == result["decision"]["track_id"] and abs(target["vx_mps"])<.3
         assert result["decision"]["count"] == 2 and result["decision"]["ttc_s"] < 1
         legacy = output/"legacy.drive"
@@ -180,35 +221,9 @@ def main():
             replay = output/"replay"
             # This case checks every recorded byte. Drop policy is exercised by the fixture and stress cases.
             subprocess.run(runner+["--scenario","replay","--qos","block","--output",str(replay),
-                                   "--manifest",str(args.manifest)], check=True,timeout=60)
+                                   "--manifest",str(args.manifest)], check=True,timeout=650)
             count=verify(replay/"capture.drive",args.manifest,1)
-            result=json_file(replay)
-            assert result["status"] == "passed"
-            assert result["same_chunk_fanout_samples"] >= sum(count.values())
-            processed = {"vision","cloud","radar_summary","pose","decision","tracks"}
-            assert all(result["published"][stream]>0 for stream in processed)
-            scene = json.loads((replay/"scene.json").read_text())
-            assert scene["observer_pid"] > 0 and processed == scene["streams"].keys()
-            vision = scene["streams"]["vision"]["thumbnail"]
-            assert len(bytes.fromhex(vision["gray_hex"])) == vision["w"]*vision["h"] > 0
-            cloud = scene["streams"]["cloud"]
-            assert cloud["points"] and cloud["height_grid"] and "obstacles" in cloud
-            preset = args.manifest.parent/"source.json"
-            if preset.is_file() and json.loads(preset.read_text()).get("dataset") == "MAN TruckScenes":
-                radar = scene["streams"]["radar_summary"]
-                assert radar["radial_velocity"] and any(abs(point[3]) > 0.4 for point in radar["points"])
-                assert result["perception"]["detections"] > 0 and result["perception"]["camera_associations"] > 0
-                assert result["perception"]["radar_associations"] > 0 and result["perception"]["confirmed_observations"] > 0
-                tracks = scene["streams"]["tracks"]
-                assert tracks["pose_valid"] and tracks["flags"] & 8
-            snapshots = (replay/"scene-history.jsonl").read_text().splitlines()
-            assert len(snapshots) > 1
-            obstacles = [box for row in snapshots
-                         for box in json.loads(row)["streams"].get("cloud",{}).get("obstacles",[])]
-            assert all(math.isfinite(box["yaw"]) and min(box["l"],box["w"],box["h"])>0 for box in obstacles)
-            if preset.is_file() and json.loads(preset.read_text()).get("dataset") == "MAN TruckScenes":
-                assert obstacles
-            assert (replay/"processes.tsv").exists() and (replay/"pool-history.tsv").stat().st_size>100
+            verify_pipeline(replay,count)
             sustained=output/"continuous"
             subprocess.run([sys.executable,str(ROOT/"tools/continuous.py"),"--bin",str(args.bin),
                             "--roudi",args.roudi,"--capture",str(replay/"capture.drive"),"--output",str(sustained),
@@ -218,6 +233,7 @@ def main():
             assert load["status"]=="passed" and len(load["runs"])==4
             for case in load["runs"]:
                 assert case["offered"]==case["published"]+case["schedule_misses"]+case["loan_failures"]
+                assert case["total_ns"]>=case["send_window_ns"]>=2e9
                 assert 1<=case["pool_peak"]<=case["pool_capacity"]
                 assert all(0<reader["received"]<=case["published"] for reader in case["readers"])
                 if case["delay_ms"]:
@@ -268,6 +284,12 @@ def main():
         subprocess.run(compare,check=True,timeout=40)
         records=json_file(bench)["runs"]
         assert len(records)==4 and all(row["deliveries"]==40 for row in records)
+        for row in records:
+            assert row["warmup"]==10 and row["elapsed_ns"]>=row["target_window_ns"]>0
+            assert row["cpu_ns"]>0 and row["pss_kib"]>0 and row["prepare_p95_ns"]>0
+            assert (row["roudi_pss_kib"]>0)==(row["method"]=="iceoryx")
+            assert 0<row["p50_ns"]<=row["p95_ns"]<=row["p99_ns"]<=row["max_ns"]
+            assert row["cycle_p95_ns"]>=row["p95_ns"]
         assert len({row["payload_signature"] for row in records})==1
         assert all(row["recorded_frames"]>1 for row in records)
         recovery=output/"recovery"
@@ -275,6 +297,7 @@ def main():
                        check=True,timeout=35)
         checks=json_file(recovery)["recovery"]
         assert checks["slow_consumer_isolated"] and checks["roudi_removed_runtime"]
+        assert checks["reused_by_sequence"] > checks["crashed_while_holding"]["sequence"]
         assert checks["restarted_subscriber_released"] and checks["unsubscribed_cleanly"]
         assert checks["first_pid"] != checks["restarted_pid"] and checks["crashed_while_holding"]["segment"] > 0
         print("DriveIPC integration passed:",output)

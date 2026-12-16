@@ -13,7 +13,7 @@ namespace
 {
 constexpr double PI = 3.14159265358979323846;
 constexpr uint64_t CAMERA_WINDOW = 70000, RADAR_WINDOW = 55000, POSE_WINDOW = 45000, MAX_WAIT = 600000;
-static_assert(sizeof(TrackMeta) == 80 && sizeof(Track) == 64 && sizeof(Decision) == 40, "perception wire layout");
+static_assert(sizeof(TrackMeta) == 120 && sizeof(Track) == 64 && sizeof(Decision) == 40, "perception wire layout");
 
 uint64_t distanceUs(uint64_t a, uint64_t b) { return a > b ? a-b : b-a; }
 
@@ -135,7 +135,6 @@ struct ImageDetections
 struct RadarReturns
 {
     std::vector<SpatialPoint> points;
-    bool doppler;
 };
 
 struct TrackState
@@ -198,8 +197,11 @@ class Fusion::Impl
             const auto stamp = clouds_.front().source.utcUs;
             const auto* vision = nearest(visions_,stamp,CAMERA_WINDOW);
             const auto* radar = nearest(radars_,stamp,RADAR_WINDOW);
-            const auto lastPoseTime = std::max({stamp,vision ? vision->stamp : stamp,radar ? radar->stamp : stamp})+POSE_WINDOW;
-            const auto ready = readyAt(1,stamp+CAMERA_WINDOW) && readyAt(2,stamp+RADAR_WINDOW) && readyAt(3,lastPoseTime);
+            // Inputs are ordered by acquisition time. Once a stream reaches the
+            // reference, no later sample can be closer. The matching tolerances
+            // filter candidates, they do not require one more 4 Hz radar scan.
+            const auto lastPoseTime = std::max({stamp,vision ? vision->stamp : stamp,radar ? radar->stamp : stamp});
+            const auto ready = readyAt(1,stamp) && readyAt(2,stamp) && readyAt(3,lastPoseTime);
             const auto deadline = newest_[0]-stamp >= MAX_WAIT;
             if (!ready && !deadline) break;
             auto frame = std::move(clouds_.front());
@@ -218,7 +220,7 @@ class Fusion::Impl
         case Kind::Cloud: return 0;
         case Kind::Vision: return 1;
         case Kind::RadarResult: return 2;
-        case Kind::State: return 3;
+        case Kind::Pose: return 3;
         default: throw std::runtime_error("unexpected fusion input");
         }
     }
@@ -231,9 +233,9 @@ class Fusion::Impl
     void store(const Header& h)
     {
         const auto* data = bytes(h);
-        if (h.stream == Kind::State)
+        if (h.stream == Kind::Pose)
         {
-            const auto pose = readValue<Vehicle>(data,h.bytes);
+            const auto pose = readValue<Motion>(data,h.bytes).pose;
             if (!validPose(pose)) throw std::runtime_error("invalid ego pose for fusion");
             append(poses_,h.utcUs,pose,512);
         }
@@ -249,16 +251,15 @@ class Fusion::Impl
         else if (h.stream == Kind::RadarResult)
         {
             const auto size = h.bytes >= sizeof(Result) ? h.bytes-sizeof(Result) : 0;
-            if ((h.reserved==RADAR_CLOUD_MAGIC || h.reserved==RADAR_POWER_MAGIC) && size % sizeof(SpatialPoint)==0
+            if (h.reserved==RADAR_POWER_MAGIC && h.bytes>=sizeof(Result) && size % sizeof(SpatialPoint)==0
                 && size/sizeof(SpatialPoint)<=4800)
-                append(radars_,h.utcUs,RadarReturns{readArray<SpatialPoint>(data,sizeof(Result),size/sizeof(SpatialPoint)),
-                                                   h.reserved==RADAR_CLOUD_MAGIC},128);
+                append(radars_,h.utcUs,RadarReturns{readArray<SpatialPoint>(data,sizeof(Result),size/sizeof(SpatialPoint))},128);
         }
         else
         {
             const auto meta = readValue<CloudMeta>(data,h.bytes,sizeof(Result));
-            const auto start = sizeof(Result)+sizeof(meta)+meta.cells*sizeof(SpatialPoint);
-            if (h.reserved != CLOUD_FORMAT || meta.cells > GRID_FORWARD*GRID_LATERAL || meta.boxes > MAX_BOXES
+            const auto start = sizeof(Result)+sizeof(meta)+meta.points*sizeof(SpatialPoint);
+            if (h.reserved != CLOUD_FORMAT || meta.points > MAX_PREVIEW_POINTS || meta.boxes > MAX_BOXES
                 || start+meta.boxes*sizeof(Box3d) != h.bytes)
                 throw std::runtime_error("invalid point-cloud output");
             FusionFrame frame{h,{},{}};
@@ -308,16 +309,19 @@ class Fusion::Impl
         if (camera_.valid) meta.flags |= SYNC_CALIBRATED;
         const auto* vision = nearest(visions_,time,CAMERA_WINDOW);
         const auto* radar = nearest(radars_,time,RADAR_WINDOW);
-        if (vision && vision->value.image.modelEnabled) { meta.cameraUs = vision->stamp; meta.flags |= SYNC_CAMERA; }
+        if (vision) { meta.cameraUs = vision->stamp; meta.flags |= SYNC_CAMERA; }
         if (radar) { meta.radarUs = radar->stamp; meta.flags |= SYNC_RADAR; }
         if (!interpolate(time,meta.ego,meta.poseBeforeUs,meta.poseAfterUs)) return;
         meta.flags |= SYNC_POSE;
         uint64_t before = 0, after = 0;
-        Vehicle cameraPose{}, radarPose{};
+        Vehicle cameraPose{};
         if (camera_.valid && (meta.flags & SYNC_CAMERA) && interpolate(vision->stamp,cameraPose,before,after))
             associateCamera(frame.tracks,meta.ego,*vision,cameraPose);
-        if (radar && interpolate(radar->stamp,radarPose,before,after))
-            associateRadar(frame.tracks,meta.ego,radar->value,radarPose);
+        if (radar && interpolate(radar->stamp,meta.radarPose,before,after))
+        {
+            meta.flags |= SYNC_RADAR_POSE;
+            associateRadar(frame.tracks,meta.ego,radar->value,meta.radarPose);
+        }
         track(frame.tracks,meta.ego,time);
     }
 
@@ -334,6 +338,7 @@ class Fusion::Impl
             for (size_t j = 0; j < boxes.size(); ++j)
             {
                 const auto& b = boxes[j];
+                if (roadside(b.label)) continue;
                 const auto iou = intersectionOverUnion(projected,b);
                 const auto common = std::max(0.0f,std::min(b.right,projected.right)-std::max(b.left,projected.left))
                                   * std::max(0.0f,std::min(b.bottom,projected.bottom)-std::max(b.top,projected.top));
@@ -357,7 +362,7 @@ class Fusion::Impl
     static void associateRadar(std::vector<Track>& objects, const Vehicle& lidarPose,
                                const RadarReturns& radar,const Vehicle& radarPose)
     {
-        struct Return { Vec position; float speed; };
+        struct Return { Vec position; float power; };
         std::vector<Return> returns;
         returns.reserve(radar.points.size());
         for (const auto& p : radar.points)
@@ -372,7 +377,7 @@ class Fusion::Impl
                 const double x = returns[j].position.x-box.x, y = returns[j].position.y-box.y;
                 const double along = std::abs(x*c+y*s), lateral = std::abs(-x*s+y*c);
                 const double gateX = box.length/2+0.7, gateY = box.width/2+0.65;
-                if (along<=gateX && lateral<=gateY && (!radar.doppler || std::abs(returns[j].position.z-box.z)<box.height/2+1.2))
+                if (along<=gateX && lateral<=gateY)
                     candidates.push_back({std::hypot(along/gateX,lateral/gateY),i,j});
             }
         }
@@ -384,8 +389,7 @@ class Fusion::Impl
             if (object.flags & TRACK_RADAR || used[match.b]) continue;
             used[match.b] = true;
             object.flags |= TRACK_RADAR;
-            if (radar.doppler) object.flags |= TRACK_DOPPLER;
-            object.radarValue = returns[match.b].speed;
+            object.radarValue = returns[match.b].power;
         }
     }
 

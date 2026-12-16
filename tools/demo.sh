@@ -2,18 +2,17 @@
 set -eu
 root=$(CDPATH='' cd -- "$(dirname -- "$0")/.." && pwd)
 build=${DRIVE_BUILD:-"$root/build"}
-scene=${DRIVE_SCENE:-city-mixed}
-case "$scene" in
-    city-mixed|city-snow|highway-rain) ;;
-    *) printf '%s\n' 'DRIVE_SCENE must be city-mixed, city-snow or highway-rain' >&2; exit 2 ;;
+case "${DRIVE_ROUTE:-A}" in
+    A) sequence=boreas-2024-12-04-14-44 ;;
+    B) sequence=boreas-2025-02-22-11-24 ;;
+    *) echo "DRIVE_ROUTE must be A or B" >&2; exit 2 ;;
 esac
-manifest="$root/data/truckscenes/$scene/manifest.tsv"
-if [ ! -s "$manifest" ]; then python3 "$root/tools/truckscenes.py" "$root/data/truckscenes/$scene" --preset "$scene"; fi
-if [ ! -s "$root/data/truckscenes/$scene/calibration.txt" ]; then
-    python3 "$root/tools/truckscenes.py" "$root/data/truckscenes/$scene" --refresh-calibration
+dir="$root/data/boreas/$sequence"
+if [ ! -s "$dir/manifest.tsv" ]; then
+    python3 "$root/tools/boreas.py" "$dir" --sequence "$sequence"
 fi
 if [ "${1:-}" = "--qt" ]; then
     shift
-    exec "$build/drive-console" --manifest "$manifest" "$@"
+    exec "$build/drive-console" --manifest "$dir/manifest.tsv" "$@"
 fi
-exec python3 "$root/tools/run.py" --bin "$build" --manifest "$manifest" "$@"
+exec python3 "$root/tools/run.py" --bin "$build" --manifest "$dir/manifest.tsv" "$@"

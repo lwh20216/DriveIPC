@@ -61,14 +61,15 @@ target_link_libraries(drive-chunk-bench PRIVATE iceoryx_posh::iceoryx_posh)
 
 if(DRIVE_QT)
     find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
-    add_library(drive-views STATIC src/console_views.cpp src/sr_view.cpp src/telemetry_table.cpp src/trace_index.cpp)
+    add_library(drive-views STATIC src/console_views.cpp src/run_storage.cpp src/bev_view.cpp src/telemetry_table.cpp src/trace_index.cpp)
     drive_target(drive-views 17)
     target_include_directories(drive-views PUBLIC src)
     target_link_libraries(drive-views PUBLIC drive-core Qt6::Widgets)
 
     add_executable(drive-console src/console.cpp)
     drive_target(drive-console 17)
-    target_compile_definitions(drive-console PRIVATE DRIVE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
+    target_compile_definitions(drive-console PRIVATE $<$<BOOL:${DRIVE_VISION}>:DRIVE_VISION>
+        DRIVE_SOURCE_DIR="${CMAKE_CURRENT_SOURCE_DIR}"
         DRIVE_ROUDI="${DRIVE_ROUDI_EXECUTABLE}")
     target_link_libraries(drive-console PRIVATE drive-views)
 endif()

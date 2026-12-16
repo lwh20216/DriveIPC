@@ -108,7 +108,7 @@ Processed cloudResult(const Header& h)
 {
     using Point = std::array<float,3>;
     constexpr auto stride = 6*sizeof(float);
-    if (h.bytes % stride) throw std::runtime_error("point layout requires six float32 fields per row");
+    if (!h.bytes || h.bytes % stride) throw std::runtime_error("point layout requires six float32 fields per row");
 
     std::array<Histogram,GROUND_NX*GROUND_NY> tiles{};
     Histogram global{};
@@ -120,7 +120,7 @@ Processed cloudResult(const Header& h)
         const auto x = static_cast<int>((p[0]+GRID_BACK)/(VOXEL*GROUND_BLOCK));
         const auto y = static_cast<int>((p[1]+GRID_HALF_WIDTH)/(VOXEL*GROUND_BLOCK));
         const auto z = static_cast<int>((p[2]-GROUND_MIN)/GROUND_STEP);
-        if (z >= GROUND_BINS) continue;
+        if (x >= GROUND_NX || y >= GROUND_NY || z >= GROUND_BINS) continue;
         ++tiles[x*GROUND_NY+y][z];
         ++global[z];
     }
@@ -134,8 +134,11 @@ Processed cloudResult(const Header& h)
     }
 
     std::vector<Voxel> grid(NX*NY);
-    struct HeightCell { uint32_t hits=0; float top=0; };
-    std::array<HeightCell,GRID_FORWARD*GRID_LATERAL> heights{};
+    // Select actual returns across the scan. Never replace them with grid-cell centers.
+    std::vector<SpatialPoint> preview;
+    preview.reserve(MAX_PREVIEW_POINTS);
+    const auto sampleEvery = (h.bytes/stride + MAX_PREVIEW_POINTS-1)/MAX_PREVIEW_POINTS;
+    uint32_t valid = 0;
     uint64_t aboveGround = 0;
     for (uint32_t i = 0; i < h.bytes; i += stride)
     {
@@ -144,10 +147,12 @@ Processed cloudResult(const Header& h)
         if (!inside(x,y,z) || y >= GRID_HALF_WIDTH || (x >= -1.5f && x < 6.1f && std::abs(y) < 1.65f)) continue;
         const auto ix = static_cast<int>((x+GRID_BACK)/VOXEL);
         const auto iy = static_cast<int>((y+GRID_HALF_WIDTH)/VOXEL);
+        if (ix >= NX || iy >= NY) continue;
         const auto relative = z-ground[(ix/GROUND_BLOCK)*GROUND_NY+iy/GROUND_BLOCK];
-        auto& height = heights[(ix/2)*GRID_LATERAL+iy/2];
-        ++height.hits;
-        height.top = std::max(height.top,relative > 0.28f ? relative : 0.0f);
+        const float intensity = at<float>(h,i+3*sizeof(float));
+        if (!std::isfinite(intensity)) continue;
+        if (valid++ % sampleEvery == 0)
+            preview.push_back({x,y,z,intensity});
         if (relative < 0.27f || relative > 4.5f) continue;
         ++aboveGround;
         grid[ix*NY+iy].add(x,y,z);
@@ -193,21 +198,12 @@ Processed cloudResult(const Header& h)
     for (const auto& box : boxes)
         if (box.x >= FRONT_START_M && std::abs(box.y) <= FRONT_HALF_WIDTH_M+box.width/2)
             nearest = std::min(nearest,box.x);
-    CloudMeta meta{0,static_cast<uint32_t>(boxes.size())};
-    result.detail.reserve(sizeof(meta)+heights.size()*sizeof(SpatialPoint)+boxes.size()*sizeof(Box3d));
+    CloudMeta meta{static_cast<uint32_t>(preview.size()),static_cast<uint32_t>(boxes.size())};
+    result.detail.reserve(sizeof(meta)+preview.size()*sizeof(SpatialPoint)+boxes.size()*sizeof(Box3d));
     appendBytes(result.detail,&meta,sizeof(meta));
-    for (int x = 0; x < GRID_FORWARD; ++x)
-        for (int y = 0; y < GRID_LATERAL; ++y)
-        {
-            const auto& cell = heights[x*GRID_LATERAL+y];
-            if (cell.hits < 3) continue;
-            const SpatialPoint point{x-GRID_BACK+0.5f,y-GRID_HALF_WIDTH+0.5f,cell.top,float(cell.hits)};
-            appendBytes(result.detail,&point,sizeof(point));
-            ++meta.cells;
-        }
-    std::memcpy(result.detail.data(),&meta,sizeof(meta));
+    appendBytes(result.detail,preview.data(),preview.size()*sizeof(SpatialPoint));
     appendBytes(result.detail,boxes.data(),boxes.size()*sizeof(Box3d));
-    result.summary = {aboveGround,nearest == FRONT_LIMIT_M ? -1.0 : nearest,double(h.bytes/stride),double(meta.cells)};
+    result.summary = {aboveGround,nearest == FRONT_LIMIT_M ? -1.0 : nearest,double(h.bytes/stride),double(valid)};
     return result;
 }
 
@@ -228,110 +224,73 @@ RadarCalibration::RadarCalibration(const std::string& text)
 Processed radarResult(const Header& h,const RadarCalibration& calibration)
 {
     Processed result;
-    if (isRadarCloud(bytes(h),h.bytes))
-    {
-        result.format = RADAR_CLOUD_MAGIC;
-        uint64_t kept = 0;
-        double nearest = std::numeric_limits<double>::infinity();
-        double strongest = -std::numeric_limits<double>::infinity();
-        const auto n = radarCount(bytes(h),h.bytes);
-        for (size_t i=0; i<n; ++i)
-        {
-            const auto point = at<RadarPoint>(h,8+i*sizeof(RadarPoint));
-            if (!inside(point.x,point.y,point.z) || !std::isfinite(point.radial) || !std::isfinite(point.rcs))
-                continue;
-            ++kept;
-            nearest = std::min(nearest,double(std::hypot(point.x,point.y)));
-            strongest = std::max(strongest,double(point.rcs));
-            if (kept <= 4800)
-            {
-                const SpatialPoint item{point.x,point.y,point.z,point.radial};
-                appendBytes(result.detail,&item,sizeof(item));
-            }
-        }
-        result.summary = {kept,std::isfinite(nearest) ? nearest : -1,std::isfinite(strongest) ? strongest : 0,double(n)};
-        return result;
-    }
-
     const auto image = decodeCamera(h);
-    if (image.width < 100 || image.height < 2)
-        throw std::runtime_error("invalid Navtech polar scan");
-    const double resolution=image.width>=6800 ? 0.0438 : 0.0596;
-    if (calibration.valid)
+    // Both supported sequences use the upgraded Navtech scan (11 bytes of
+    // metadata per azimuth). A Cartesian preview is not a polar measurement.
+    if (image.width != 6859 || image.height != 400)
+        throw std::runtime_error("expected 400 x 6859 Navtech polar scan");
+    constexpr double resolution=NAVTECH_BIN_M;
+    if (!calibration.valid)
     {
-        const auto& transform=calibration.egoFromRadar;
-        const unsigned first=11+static_cast<unsigned>(std::ceil((1.5+0.31)/resolution));
-        const unsigned last=std::min(image.width-1,11+static_cast<unsigned>((66+0.31)/resolution));
-        if (first+2>=last) throw std::runtime_error("invalid range extent in Navtech scan");
-        std::array<uint32_t,256> histogram{};
-        uint32_t count=0;
-        for (unsigned row=0;row<image.height;row+=2)
-            for (unsigned col=first;col<last;++col)
-            {
-                ++histogram[image.pixels[row*image.width+col]];
-                ++count;
-            }
-        uint32_t below=0;
-        unsigned threshold=0;
-        while (threshold<255 && below<count*0.97) below+=histogram[threshold++];
-        threshold=std::max(24U,threshold);
-        uint32_t kept=0;
-        double nearest=std::numeric_limits<double>::infinity();
-        unsigned maximum=0;
-        for (unsigned row=0;row<image.height;row+=2)
-        {
-            const auto* ray=image.pixels.data()+row*image.width;
-            const auto angle=(unsigned(ray[8])+256U*unsigned(ray[9]))*3.141592653589793/2800;
-            const auto c=std::cos(angle),s=std::sin(angle);
-            std::vector<unsigned> peaks;
-            for (unsigned col=first;col<last;++col)
-                if (ray[col]>=threshold && ray[col]>ray[col-1] && ray[col]>=ray[col+1]) peaks.push_back(col);
-            std::stable_sort(peaks.begin(),peaks.end(),[&](unsigned a,unsigned b) { return ray[a]>ray[b]; });
-            std::array<unsigned,6> selected{};
-            size_t n=0;
-            for (const auto col:peaks)
-            {
-                if (n==selected.size()) break;
-                if (std::any_of(selected.begin(),selected.begin()+n,[col](unsigned other) {
-                        return (col>other ? col-other : other-col)<7;
-                    })) continue;
-                selected[n++]=col;
-                const auto range=(col-11)*resolution-0.31;
-                const auto x=range*c,y=range*s;
-                const SpatialPoint item{float(transform[0]*x+transform[1]*y+transform[9]),
-                                        float(transform[3]*x+transform[4]*y+transform[10]),
-                                        float(transform[6]*x+transform[7]*y+transform[11]),float(ray[col])/255};
-                appendBytes(result.detail,&item,sizeof(item));
-                nearest=std::min(nearest,range);
-                maximum=std::max(maximum,unsigned(ray[col]));
-                ++kept;
-            }
-        }
-        result.format=RADAR_POWER_MAGIC;
-        result.summary={kept,kept ? nearest : -1,double(maximum),double(image.height)};
+        // Without extrinsics, report image dimensions only. No ego-frame peaks.
+        result.summary={0,-1,0,double(image.height)};
         return result;
     }
-    uint64_t count = 0;
-    int maximum = 0;
-    unsigned maxBin = 0;
-    for (unsigned row=0; row<image.height; ++row)
-    {
-        const auto* ray = image.pixels.data()+row*image.width;
-        const auto angle = (unsigned(ray[8])+256U*unsigned(ray[9]))*3.141592653589793/2800;
-        for (unsigned col=28; col<image.width; ++col)
+    const auto& transform=calibration.egoFromRadar;
+    // Range bins represent intervals. Keep both up/down chirps and mask
+    // near-field returns. Neither chirp type alone is a radial velocity.
+    const unsigned first=11+static_cast<unsigned>(std::ceil((2.5-NAVTECH_OFFSET_M)/resolution-.5));
+    const unsigned last=std::min(image.width-1,11+static_cast<unsigned>((66-NAVTECH_OFFSET_M)/resolution));
+    if (first+2>=last) throw std::runtime_error("invalid range extent in Navtech scan");
+    std::array<uint32_t,256> histogram{};
+    uint32_t count=0;
+    for (unsigned row=0;row<image.height;++row)
+        for (unsigned col=first;col<last;++col)
         {
-            const auto p = ray[col];
-            if (p > 160) ++count;
-            if (p > maximum) { maximum = p; maxBin = col-11; }
-            const auto range=(col-11)*resolution-0.31;
-            if (range>66 || row%2 || col%4 || p <= 180 || result.detail.size() >= 4800*sizeof(SpatialPoint))
-                continue;
-            const auto x=range*std::cos(angle),y=range*std::sin(angle);
-            const SpatialPoint item{float(x),float(y),0,float(p)/255};
+            ++histogram[image.pixels[row*image.width+col]];
+            ++count;
+        }
+    uint32_t below=0;
+    unsigned threshold=0;
+    while (threshold<255 && below<count*0.97) below+=histogram[threshold++];
+    threshold=std::max(24U,threshold);
+    uint32_t kept=0;
+    double nearest=std::numeric_limits<double>::infinity();
+    unsigned maximum=0;
+    for (unsigned row=0;row<image.height;++row)
+    {
+        const auto* ray=image.pixels.data()+row*image.width;
+        const auto encoder=unsigned(ray[8])+256U*unsigned(ray[9]);
+        if (encoder>=5600 || (ray[10]!=0 && ray[10]!=255))
+            throw std::runtime_error("invalid Navtech encoder or chirp type");
+        const auto angle=encoder*3.141592653589793/2800;
+        const auto c=std::cos(angle),s=std::sin(angle);
+        std::vector<unsigned> peaks;
+        for (unsigned col=first;col<last;++col)
+            if (ray[col]>=threshold && ray[col]>ray[col-1] && ray[col]>=ray[col+1]) peaks.push_back(col);
+        std::stable_sort(peaks.begin(),peaks.end(),[&](unsigned a,unsigned b) { return ray[a]>ray[b]; });
+        std::array<unsigned,6> selected{};
+        size_t n=0;
+        for (const auto col:peaks)
+        {
+            if (n==selected.size()) break;
+            if (std::any_of(selected.begin(),selected.begin()+n,[col](unsigned other) {
+                    return (col>other ? col-other : other-col)<7;
+                })) continue;
+            selected[n++]=col;
+            const auto range=(col-11+.5)*resolution+NAVTECH_OFFSET_M;
+            const auto x=range*c,y=range*s;
+            const SpatialPoint item{float(transform[0]*x+transform[1]*y+transform[9]),
+                                    float(transform[3]*x+transform[4]*y+transform[10]),
+                                    float(transform[6]*x+transform[7]*y+transform[11]),float(ray[col])/255};
             appendBytes(result.detail,&item,sizeof(item));
+            nearest=std::min(nearest,range);
+            maximum=std::max(maximum,unsigned(ray[col]));
+            ++kept;
         }
     }
-    result.summary = {count,maximum ? maxBin*resolution-0.31 : -1,double(maximum),double(image.height)};
+    result.format=RADAR_POWER_MAGIC;
+    result.summary={kept,kept ? nearest : -1,double(maximum),double(image.height)};
     return result;
 }
 } // namespace drive

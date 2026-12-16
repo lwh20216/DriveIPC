@@ -1,4 +1,8 @@
 #include "console_views.hpp"
+#include "run_storage.hpp"
+#include <QMessageBox>
+#include <QHeaderView>
+#include <QTableWidget>
 #include "drive/scene.hpp"
 
 #include <QAction>
@@ -21,7 +25,6 @@
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QImageReader>
-#include <QInputDialog>
 #include <QJsonDocument>
 #include <QLineEdit>
 #include <QListWidget>
@@ -38,6 +41,7 @@
 #include <QScreen>
 #include <QScrollBar>
 #include <QSettings>
+#include <QStandardPaths>
 #include <QShortcut>
 #include <QSignalBlocker>
 #include <QSlider>
@@ -67,9 +71,9 @@ using Samples = std::array<std::vector<drive::Event>,4>;
 using Frames = std::array<int,4>;
 const QStringList STREAM_NAMES{"camera","lidar","radar","state"};
 const Frames NO_FRAMES{-1,-1,-1,-1};
-const char* const TRUCKSCENES = "data/truckscenes/manifest.tsv";
+const char* const ROUTE_B = "boreas-2025-02-22-11-24";
 const char* const BOREAS = "boreas-2024-12-04-14-44";
-constexpr int LAYOUT_VERSION=1;
+constexpr int LAYOUT_VERSION=2;
 
 QString elapsedLabel(uint64_t milliseconds)
 {
@@ -313,7 +317,7 @@ class Dashboard final : public QMainWindow
   public:
     Dashboard()
     {
-        setWindowTitle("DriveIPC · 智能驾驶 IPC 工程控制台");
+        setWindowTitle("DriveIPC · 多传感器 IPC 工作台");
         const auto available=QApplication::primaryScreen()->availableGeometry().size();
         resize(std::min(1440,available.width()),std::min(890,available.height()));
         root_=qEnvironmentVariable("DRIVE_ROOT",QStringLiteral(DRIVE_SOURCE_DIR));
@@ -340,30 +344,19 @@ class Dashboard final : public QMainWindow
         auto* toolbar=new QHBoxLayout;
         layout->addLayout(toolbar);
         auto* menu=new QMenu(this);
-        auto* boreasMenu=menu->addMenu("Boreas 完整驾驶序列");
-        QStringList boreasIds{QString::fromLatin1(BOREAS)};
-        for (const auto& folder:QDir(fileIn(root_,"data/boreas")).entryList({"boreas-*"},QDir::Dirs|QDir::NoDotAndDotDot))
-            if (!boreasIds.contains(folder)) boreasIds.append(folder);
-        for (const auto& id:boreasIds)
-            boreasMenu->addAction(id,this,[this,id] { chooseBoreas(id); });
-        boreasMenu->addAction("导入其他官方序列…",this,[this] {
-            bool ok=false;
-            const auto id=QInputDialog::getText(this,"导入 Boreas","官方序列编号",QLineEdit::Normal,BOREAS,&ok).trimmed();
-            if (ok && !id.isEmpty()) chooseBoreas(id);
-        });
-        menu->addSeparator();
-        presets_=object(readFile(fileIn(root_,"config/truckscenes.json")));
-        for (const auto entry : presets_["scenes"].toArray())
+        for (const auto route : {BOREAS,ROUTE_B})
         {
-            const auto scene=entry.toObject();
-            menu->addAction(scene["label"].toString(),this,[this,id=scene["id"].toString()] {
-                const auto file=presetManifest(id);
-                if (QFileInfo::exists(file)) selectDataset(file);
-                else prepareDataset(id);
+            const auto id=QString::fromLatin1(route);
+            auto* action=menu->addAction(QString(),this,[this,id] { chooseBoreas(id); });
+            connect(menu,&QMenu::aboutToShow,this,[this,action,id] {
+                const QString description=id==BOREAS ? "路线 A · 城市道路 · 169 s" : "路线 B · 雪地道路 · 368 s";
+                const QString state=QFileInfo::exists(boreasManifest(id)) ? "本地" :
+                    id==BOREAS ? "下载 12.9 GiB" : "下载 31.5 GiB";
+                action->setText(description+"   ·   "+state);
+                action->setToolTip(id);
             });
         }
-        if (QFileInfo::exists(fileIn(root_,TRUCKSCENES)))
-            menu->addAction("城市转弯 · 首版摘录",this,[this] { selectDataset(fileIn(root_,TRUCKSCENES)); });
+        menu->addSeparator();
         menu->addAction("打开其他数据清单…",this,[this] {
             const auto file=QFileDialog::getOpenFileName(this,"打开数据清单",
                 sourceFile_.isEmpty() ? fileIn(root_,"data") : QFileInfo(sourceFile_).dir().path(),"TSV (*.tsv)");
@@ -394,6 +387,7 @@ class Dashboard final : public QMainWindow
         pauseShortcut->setContext(Qt::ApplicationShortcut);
         connect(pauseShortcut,&QShortcut::activated,pause_,&QPushButton::click);
         stop_=button(toolbar,"停止",[this] { worker_.terminate(); });
+        storage_=button(toolbar,"清理缓存/录像",[this] { manageStorage(); });
         toolbar->addWidget(status_);
         auto* timeBar=new QHBoxLayout;
         layout->addLayout(timeBar);
@@ -437,7 +431,7 @@ class Dashboard final : public QMainWindow
         });
         createPublisher();
         subscriber_=new console::SubscriberPanel;
-        dock(1,"订阅端 · SR",subscriber_);
+        dock(1,"订阅端 · 处理结果",subscriber_);
         createMonitoring();
         createExperiments();
         createHistory();
@@ -468,7 +462,7 @@ class Dashboard final : public QMainWindow
             restoreGeometry(settings.value("geometry").toByteArray());
             if (settings.contains("panels")) restored=restoreState(settings.value("panels").toByteArray(),LAYOUT_VERSION);
         }
-        if (!restored) QTimer::singleShot(0,this,[this] { balanceDocks(); });
+        if (!restored) QTimer::singleShot(60,this,[this] { balanceDocks(); });
 
         setStyleSheet(WINDOW_STYLE);
 
@@ -489,8 +483,7 @@ class Dashboard final : public QMainWindow
         if (initial.isEmpty())
         {
             initial=boreasManifest(BOREAS);
-            if (!QFileInfo::exists(initial)) initial=presetManifest(presets_["default"].toString());
-            if (!QFileInfo::exists(initial)) initial=fileIn(root_,TRUCKSCENES);
+            if (!QFileInfo::exists(initial)) initial=boreasManifest(ROUTE_B);
         }
         if (!recording.isEmpty()) selectDataset(recording,true);
         else if (QFileInfo::exists(initial)) selectDataset(initial);
@@ -513,13 +506,12 @@ class Dashboard final : public QMainWindow
         if (!rawSource.isEmpty())
             if (auto* source=monitorTabs_->currentWidget()->findChild<QComboBox*>("rawSource"))
                 source->setCurrentIndex(source->findData(rawSource));
-        const auto srLayer=argument("--sr-layer");
-        if (!srLayer.isEmpty()) subscriber_->selectLayer(srLayer);
-        const auto srPosition=argument("--sr-position");
-        if (!srPosition.isEmpty())
+        alignSource_->setChecked(!QCoreApplication::arguments().contains("--latest-input"));
+        const auto position=argument("--position");
+        if (!position.isEmpty())
         {
-            if (dataset_) frames_->setValue(qRound(frames_->maximum()*std::clamp(srPosition.toDouble(),0.0,1.0)));
-            else subscriber_->seekArchive(srPosition.toDouble());
+            if (dataset_) frames_->setValue(qRound(frames_->maximum()*std::clamp(position.toDouble(),0.0,1.0)));
+            else subscriber_->seekArchive(position.toDouble());
         }
         const auto logView=argument("--log-view");
         if (!logView.isEmpty()) historyTabs_->setCurrentIndex(logView.toInt());
@@ -601,7 +593,7 @@ class Dashboard final : public QMainWindow
     void balanceDocks()
     {
         resizeDocks({docks_[0],docks_[1]},{475,800},Qt::Horizontal);
-        resizeDocks({docks_[2]},{std::clamp(height()*2/5,300,410)},Qt::Vertical);
+        resizeDocks({docks_[0],docks_[2]},{height()*3/5,std::clamp(height()/4,180,300)},Qt::Vertical);
     }
     QPushButton* button(QHBoxLayout* layout,const QString& title,std::function<void()> call)
     {
@@ -641,6 +633,10 @@ class Dashboard final : public QMainWindow
         lidar_=image(images,"激光雷达 · XYZ 俯视投影",0,1);
         radar_=image(images,"毫米波雷达",1,0,&radarTitle_);
         pose_=image(images,"车辆状态 · 实车位置与航向",1,1);
+        alignSource_=new QCheckBox("按订阅快照对照输入");
+        alignSource_->setToolTip("按每路业务结果的采集时间查找对应输入。未匹配的流使用普通预览，不改变发布进度。");
+        view->addWidget(alignSource_);
+        connect(alignSource_,&QCheckBox::toggled,this,[this] { nextPublisher_=0; });
         sensorStatus_=new QLabel("选择场景查看原始数据");
         sensorStatus_->setProperty("muted",true);
         sensorStatus_->setWordWrap(true);
@@ -710,6 +706,7 @@ class Dashboard final : public QMainWindow
         qos_=new QComboBox;
         qos_->addItem("丢弃较旧数据","drop");
         qos_->addItem("等待消费者","block");
+        qos_->setCurrentIndex(1);
         replay->addRow("队列满时",qos_);
         cpuCores_=parameter(replay,"实验限用 CPU 核数",0,std::max(1,QThread::idealThreadCount()),0);
         cpuCores_->setSpecialValueText("系统默认");
@@ -725,13 +722,117 @@ class Dashboard final : public QMainWindow
         dock(3,"性能实验",page);
     }
 
+    void manageStorage()
+    {
+        if (worker_.state()!=QProcess::NotRunning) return;
+        const auto input=captureSource_ ? sourceFile_ : QString{};
+        const auto entries=console::storedRuns(runs_,input);
+        if (entries.empty())
+        {
+            QMessageBox::information(this,"缓存与录像","没有可清理的已结束运行。");
+            return;
+        }
+        QDialog dialog(this);
+        dialog.setWindowTitle("清理缓存与录像");
+        dialog.resize(660,440);
+        auto* layout=new QVBoxLayout(&dialog);
+        auto* note=new QLabel("缓存包含 订阅快照与回看时间轴。全选会跳过正在使用的录像。\n仅删除勾选的文件，保留运行目录、日志、实验结果和原始数据集。");
+        note->setWordWrap(true);
+        layout->addWidget(note);
+        auto* table=new QTableWidget(entries.size(),3);
+        table->setHorizontalHeaderLabels({"运行目录","订阅缓存","录制文件"});
+        table->setEditTriggers(QAbstractItemView::NoEditTriggers);
+        table->horizontalHeader()->setSectionResizeMode(0,QHeaderView::Stretch);
+        table->horizontalHeader()->setSectionResizeMode(1,QHeaderView::ResizeToContents);
+        table->horizontalHeader()->setSectionResizeMode(2,QHeaderView::ResizeToContents);
+        layout->addWidget(table);
+        for (int row=0;row<entries.size();++row)
+        {
+            const auto& entry=entries[row];
+            table->setItem(row,0,new QTableWidgetItem(entry.name));
+            for (int col:{1,2})
+            {
+                const auto size=col==1 ? entry.snapshots : entry.recording;
+                const auto locked=col==2 && entry.inUse;
+                auto* cell=new QTableWidgetItem(!size ? "—" : console::byteSize(size)+(locked ? "（使用中）" : ""));
+                cell->setData(Qt::UserRole,size);
+                if (size && !locked) cell->setCheckState(Qt::Unchecked);
+                else cell->setFlags(Qt::NoItemFlags);
+                table->setItem(row,col,cell);
+            }
+        }
+        auto* actions=new QHBoxLayout;
+        layout->addLayout(actions);
+        auto* selectAll=new QCheckBox("全选");
+        actions->addWidget(selectAll);
+        auto* selected=new QLabel;
+        actions->addWidget(selected,1);
+        button(actions,"取消",[&dialog] { dialog.reject(); });
+        auto* erase=button(actions,"删除所选",[&dialog] { dialog.accept(); });
+        qint64 bytes=0;
+        int captures=0;
+        const auto update=[&] {
+            bytes=0;
+            captures=0;
+            int available=0,checked=0;
+            for (int row=0;row<table->rowCount();++row)
+                for (int col:{1,2})
+                {
+                    const auto* cell=table->item(row,col);
+                    if (!(cell->flags() & Qt::ItemIsEnabled)) continue;
+                    ++available;
+                    if (cell->checkState()==Qt::Checked)
+                    {
+                        ++checked;
+                        bytes+=cell->data(Qt::UserRole).toLongLong();
+                        if (col==2) ++captures;
+                    }
+                }
+            selectAll->setEnabled(available>0);
+            selectAll->setTristate(checked>0 && checked<available);
+            selectAll->setCheckState(!checked ? Qt::Unchecked :
+                                     checked==available ? Qt::Checked : Qt::PartiallyChecked);
+            selected->setText(QString("已选 %1，含 %2 份录像").arg(console::byteSize(bytes)).arg(captures));
+            erase->setEnabled(bytes>0);
+        };
+        connect(selectAll,&QCheckBox::clicked,&dialog,[&](bool all) {
+            const QSignalBlocker block(table);
+            for (int row=0;row<table->rowCount();++row)
+                for (int col:{1,2})
+                {
+                    auto* cell=table->item(row,col);
+                    if (cell->flags() & Qt::ItemIsEnabled) cell->setCheckState(all ? Qt::Checked : Qt::Unchecked);
+                }
+            update();
+        });
+        connect(table,&QTableWidget::itemChanged,&dialog,update);
+        update();
+        if (dialog.exec()!=QDialog::Accepted || !bytes) return;
+        if (QMessageBox::warning(this,"永久删除所选文件",
+            selected->text()+"。删除后无法恢复，依赖这些录像的历史运行将无法再次回放。确定删除？",
+            QMessageBox::Yes|QMessageBox::Cancel,QMessageBox::Cancel)!=QMessageBox::Yes) return;
+        QStringList failed;
+        for (int row=0;row<table->rowCount();++row)
+        {
+            const bool cache=table->item(row,1)->checkState()==Qt::Checked;
+            const bool capture=table->item(row,2)->checkState()==Qt::Checked;
+            if (!cache && !capture) continue;
+            const auto& name=entries[row].name;
+            failed.append(console::removeRunFiles(runs_,input,name,cache,capture));
+            if (cache && QDir(current_)==QDir(fileIn(runs_,name))) subscriber_->refresh({},false);
+        }
+        if (!failed.empty()) QMessageBox::warning(this,"部分文件未能删除",failed.join('\n'));
+        buttons();
+        updateView();
+    }
+
     void createHistory()
     {
         auto* page=new QWidget;
         auto* layout=new QVBoxLayout(page);
         auto* actions=new QHBoxLayout;
         layout->addLayout(actions);
-        historyRefresh_=button(actions,"读取 Redis 历史",[this] { start("history"); });
+        historyRefresh_=button(actions,redisAvailable_ ? "读取 Redis 历史" : "读取本地历史",[this] { start("history"); });
         folder_=button(actions,"打开本次运行目录",[this] {
             QDesktopServices::openUrl(QUrl::fromLocalFile(current_));
         });
@@ -762,6 +863,7 @@ class Dashboard final : public QMainWindow
         redisLayout->addWidget(redisPath);
         redisLogs_=text(redisLayout);
         historyTabs_->addTab(redisPage,"Redis 服务日志");
+        historyTabs_->setTabVisible(2,redisAvailable_);
         connect(historyTabs_,&QTabWidget::currentChanged,this,[this] { updateLogs(); });
         connect(logFiles_,&QComboBox::currentIndexChanged,this,[this] { updateLogs(); });
         dock(4,"历史与日志",page);
@@ -813,7 +915,6 @@ class Dashboard final : public QMainWindow
         for (auto* panel : {camera_,lidar_,radar_,pose_}) renderImage(panel,{});
         frameLabel_->clear();
         sensorStatus_->setText("选择数据场景查看发布端输入");
-        subscriber_->loadDataset({},nullptr,samples_[3]);
         sourceFile_.clear();
         captureSource_=false;
         firstUtc_=endUtc_=0;
@@ -835,15 +936,12 @@ class Dashboard final : public QMainWindow
                 if (stream<samples.size()) samples[stream].push_back(event);
             }
             const auto meta=capture ? QJsonObject{} : object(readFile(fileIn(QFileInfo(file).absolutePath(),"source.json")));
-            const auto radarSource=meta["radar_channels"].toArray();
-            radarLegend_=meta["dataset"].toString().startsWith("Boreas") ? "Navtech · 原始极坐标强度"
-                : "毫米波 · 青色相对接近，橙色相对远离";
+            radarLegend_="Navtech · 极坐标强度，无径向速度";
             const auto rates=meta["rates_hz"].toObject();
             sceneRates_=rates.isEmpty() ? QString{} : QString("采集频率  相机 %1 · LiDAR %2 · 雷达 %3 · 状态 %4 Hz")
                 .arg(rates["camera"].toDouble(),0,'f',1).arg(rates["lidar"].toDouble(),0,'f',1)
                 .arg(rates["radar"].toDouble(),0,'f',1).arg(rates["state"].toDouble(),0,'f',1);
-            lidarFrame_=radarSource.isEmpty() && !capture && meta["point_frame"].toString().isEmpty()
-                ? "X ↑   点云原坐标" : "车头 ↑   车体坐标";
+            lidarFrame_="车头 ↑   车体坐标";
             QVector<drive::Vehicle> poses;
             for (const auto& event : samples[3])
             {
@@ -856,7 +954,8 @@ class Dashboard final : public QMainWindow
             const auto sequence=meta["sequence"].toString();
             const auto dataset=meta["dataset"].toString(QFileInfo(file).fileName());
             auto label=meta["label"].toString();
-            if (label.isEmpty() && sequence=="scene-fb64d203d417452f830ca73efed80c41-11") label="城市转弯";
+            if (sequence==BOREAS) label="路线 A · 城市道路";
+            if (sequence==ROUTE_B) label="路线 B · 雪地道路";
             if (label.isEmpty()) label=sequence;
             source_->setText(capture ? QString("IPC 录制 · %1 · %2 s%3").arg(QFileInfo(file).dir().dirName())
                                  .arg((data->events().back().stamp-data->events().front().stamp)/1e6,0,'f',1)
@@ -866,7 +965,6 @@ class Dashboard final : public QMainWindow
             dataset_=std::move(data);
             samples_=std::move(samples);
             poses_=std::move(poses);
-            subscriber_->loadDataset(capture ? QString{} : sourceFile_,dataset_.get(),samples_[3]);
             const QSignalBlocker block(frames_);
             firstUtc_=dataset_->events().front().stamp;
             endUtc_=dataset_->events().back().stamp;
@@ -900,27 +998,13 @@ class Dashboard final : public QMainWindow
         updateView();
     }
 
-    QString presetManifest(const QString& id) const { return fileIn(root_,"data/truckscenes/"+id+"/manifest.tsv"); }
-
     QString boreasManifest(const QString& id) const { return fileIn(root_,"data/boreas/"+id+"/manifest.tsv"); }
 
     void chooseBoreas(const QString& id)
     {
-        static const QRegularExpression format("^boreas-\\d{4}-\\d\\d-\\d\\d-\\d\\d-\\d\\d$");
-        if (!format.match(id).hasMatch())
-        {
-            status_->setText("序列编号格式错误");
-            return;
-        }
         pendingManifest_=boreasManifest(id);
         if (QFileInfo::exists(pendingManifest_)) selectDataset(pendingManifest_);
         else launch("prepare",{pathForTool("boreas"),QFileInfo(pendingManifest_).absolutePath(),"--sequence",id});
-    }
-
-    void prepareDataset(const QString& id)
-    {
-        pendingManifest_=presetManifest(id);
-        launch("prepare", {pathForTool("truckscenes"),QFileInfo(pendingManifest_).absolutePath(),"--preset",id});
     }
 
     QString pathForTool(const QString& name) const { return fileIn(root_,"tools/"+name+".py"); }
@@ -965,7 +1049,7 @@ class Dashboard final : public QMainWindow
         {
             const bool recording=config["capture"].isString();
             auto file=config[recording ? "capture" : "manifest"].toString();
-            const auto marker=file.lastIndexOf("/data/truckscenes/");
+            const auto marker=file.lastIndexOf("/data/boreas/");
             if (!QFileInfo::exists(file) && marker>=0) file=fileIn(root_,file.mid(marker+1));
             if (file.isEmpty() || !loadDataset(file,recording)) clearDataset();
         }
@@ -981,6 +1065,7 @@ class Dashboard final : public QMainWindow
     {
         const bool idle=worker_.state()==QProcess::NotRunning;
         datasetButton_->setEnabled(idle);
+        storage_->setEnabled(idle);
         useRecording_->setEnabled(idle && !current_.isEmpty() && QFileInfo::exists(fileIn(current_,"capture.drive")));
         run_->setEnabled(idle && bool(dataset_));
         run_->setText(captureSource_ ? "回放录制" : "运行场景");
@@ -1008,7 +1093,11 @@ class Dashboard final : public QMainWindow
             || (scenario=="regression" && !captureSource_)) return;
         const QStringList source{captureSource_ ? "--capture" : "--manifest",sourceFile_};
         QStringList command{pathForTool(scenario=="bench" || scenario=="continuous" || scenario=="regression" ? scenario : "run"),
-                            "--bin",binary_,"--redis",fileIn(runs_,"redis")};
+                            "--bin",binary_};
+        if (redisAvailable_) command+=QStringList{"--redis",fileIn(runs_,"redis")};
+#ifndef DRIVE_VISION
+        if (scenario=="replay" || scenario=="regression") command+=QStringList{"--model","off"};
+#endif
         if (scenario=="history")
         {
             command+="--history";
@@ -1080,7 +1169,7 @@ class Dashboard final : public QMainWindow
         mode_=mode;
         processOutput_.clear();
         if (mode!="history") logs_->clear();
-        status_->setText(mode=="prepare" ? "正在准备真实传感器数据" : mode=="history" ? "正在读取 Redis" : "正在启动");
+        status_->setText(mode=="prepare" ? "正在准备真实传感器数据" : mode=="history" ? "正在读取历史" : "正在启动");
         worker_.setWorkingDirectory(root_);
         worker_.start("python3",command);
         buttons();
@@ -1131,12 +1220,12 @@ class Dashboard final : public QMainWindow
                         +"    "+statusLabel(row["status"].toString()),history_);
                     entry->setData(Qt::UserRole,row["directory"].toString());
                 }
-                status_->setText(QString("Redis 历史 · %1 条").arg(history_->count()));
+                status_->setText(QString("%1历史 · %2 条").arg(redisAvailable_ ? "Redis " : "本地").arg(history_->count()));
             }
             else
             {
                 logs_->appendPlainText(QString::fromUtf8(processOutput_).trimmed());
-                status_->setText("读取 Redis 失败 · 查看日志");
+                status_->setText("读取历史失败 · 查看日志");
             }
         }
         else
@@ -1213,9 +1302,9 @@ class Dashboard final : public QMainWindow
             buttons();
             return;
         }
-        visualize();
         previewTime_=firstUtc_+uint64_t(frames_->value())*1000;
         subscriber_->seekTime(*previewTime_);
+        visualize();
     }
 
     QByteArray payload(unsigned stream,int index)
@@ -1243,6 +1332,8 @@ class Dashboard final : public QMainWindow
         const bool live=activeReplay();
         const auto stamp=firstUtc_+uint64_t(frames_->value())*1000;
         QStringList frameNames;
+        const bool matching=alignSource_->isChecked() && !current_.isEmpty();
+        int matched=0;
         for (unsigned i=0;i<samples_.size();++i)
         {
             if (samples_[i].empty()) continue;
@@ -1252,6 +1343,16 @@ class Dashboard final : public QMainWindow
                 indices[i]=latest.utc ? closestSample(samples_[i],latest.utc) : publishedFrame(samples_[i],latest.sequence);
             }
             else indices[i]=closestSample(samples_[i],stamp);
+            if (matching)
+            {
+                const auto requested=subscriber_->sourceStamp(i);
+                const int index=closestSample(samples_[i],requested);
+                if (requested && index>=0 && samples_[i][index].stamp==requested)
+                {
+                    indices[i]=index;
+                    ++matched;
+                }
+            }
             if (indices[i]>=0)
                 frameNames<<QString("%1 %2/%3").arg(console::topicName(STREAM_NAMES[i]))
                     .arg(indices[i]+1).arg(samples_[i].size());
@@ -1272,28 +1373,20 @@ class Dashboard final : public QMainWindow
             if (indices[2]!=lastFrames_[2] || indices[2]<0)
             {
                 const auto body=payload(2,indices[2]);
-                if (drive::isRadarCloud(body.constData(),body.size()))
+                const auto polar=QImage::fromData(body);
+                radarTitle_->setText("Navtech · 0–66 m 极坐标强度");
+                if (polar.width()==6859 && polar.height()==400)
                 {
-                    radarTitle_->setText("毫米波雷达 · 车体坐标俯视");
-                    renderImage(radar_,console::radarImage(body));
+                    const auto columns=int((66-drive::NAVTECH_OFFSET_M)/drive::NAVTECH_BIN_M);
+                    renderImage(radar_,polar.copy(11,0,columns,polar.height()));
                 }
-                else
-                {
-                    const auto polar=QImage::fromData(body);
-                    radarTitle_->setText("Navtech · 0–66 m 极坐标强度");
-                    if (polar.width()>11)
-                    {
-                        const auto resolution=polar.width()>=6800 ? .0438 : .0596;
-                        const auto columns=std::min(polar.width()-11,int((66+.31)/resolution));
-                        renderImage(radar_,polar.copy(11,0,columns,polar.height()));
-                    }
-                    else renderImage(radar_,{});
-                }
+                else renderImage(radar_,{});
             }
             if (indices[3]!=lastFrames_[3] || indices[3]<0) renderImage(pose_,trajectoryImage(poses_,indices[3]));
         }
         lastFrames_=indices;
-        sensorStatus_->setText((live ? "已发布帧  " : captureSource_ ? "录制预览  " : "数据集预览  ")+frameNames.join("   ·   ")
+        const auto alignment=matching ? QString("快照匹配 %1 / 4 路 · ").arg(matched) : QString{};
+        sensorStatus_->setText(alignment+(live ? "发布预览  " : captureSource_ ? "录制预览  " : "数据集预览  ")+frameNames.join("   ·   ")
                                +"     |     "+radarLegend_+(sceneRates_.isEmpty() ? "" : '\n'+sceneRates_));
     }
 
@@ -1316,15 +1409,18 @@ class Dashboard final : public QMainWindow
             }
         }
         updateTimeLabel();
-        if (docks_[0]->isVisible() && now>=nextPublisher_)
+        const bool align=alignSource_->isChecked() && docks_[0]->isVisible();
+        if (docks_[1]->isVisible() || align)
+        {
+            const auto clock=activeReplay() ? clockPosition_ :
+                current_.isEmpty() ? ReplayPosition{} : replayPosition(current_);
+            subscriber_->refresh(current_,active,clock.start,clock.period);
+            if (!active && previewTime_) subscriber_->seekTime(*previewTime_);
+        }
+        if (docks_[0]->isVisible() && (align || now>=nextPublisher_))
         {
             visualize();
             nextPublisher_=now+240000000;
-        }
-        if (docks_[1]->isVisible())
-        {
-            subscriber_->refresh(current_,active);
-            if (!active && previewTime_) subscriber_->seekTime(*previewTime_);
         }
         if (docks_[2]->isVisible() && now>=nextMonitor_)
         {
@@ -1415,18 +1511,23 @@ class Dashboard final : public QMainWindow
         const auto rows=result["runs"].toArray();
         const auto config=result["config"].toObject();
         const auto first=rows.isEmpty() ? QJsonObject{} : rows[0].toObject();
-        const auto sample=config["manifest"].isString() ? "场景 "+console::topicName(config["stream"].toString()) : QString("固定载荷");
+        const auto sample=(config["manifest"].isString() || config["capture"].isString()) ? "场景 "+console::topicName(config["stream"].toString()) : QString("固定载荷");
         QStringList text{QString("%1 · %2 个录制样本 · %3 核 · 序列指纹 %4")
             .arg(sample).arg(first["recorded_frames"].toInt()).arg(result["cpu_affinity"].toArray().size())
             .arg(first["payload_signature"].toString("—")),
-            "机制       轮次    交付数    P95 (ms)    P99 (ms)    交付 MiB/s    迟到时隙"};
+            "单向延迟 · CPU 按单核 100% 计 · PSS 为收发进程合计，RouDi 单列",
+            "机制       轮次    交付数    P95 (ms)    P99 (ms)    交付 MiB/s    迟到    CPU %    PSS MiB    RouDi CPU % / MiB"};
         for (const auto item : rows)
         {
             const auto row=item.toObject();
-            text<<QString("%1 %2 %3 %4 %5 %6 %7")
+            text<<QString("%1 %2 %3 %4 %5 %6 %7 %8 %9 %10")
                 .arg(row["method"].toString(),-10).arg(row["repeat"].toInt(),-7).arg(row["deliveries"].toInt(),-9)
                 .arg(row["p95_ns"].toDouble()/1e6,-11,'f',3).arg(row["p99_ns"].toDouble()/1e6,-11,'f',3)
-                .arg(row["mib_s"].toDouble(),-13,'f',2).arg(row["missed_schedule_slots"].toInt());
+                .arg(row["mib_s"].toDouble(),-13,'f',2).arg(row["missed_schedule_slots"].toInt(),-7)
+                .arg(row.contains("cpu_pct") ? QString::number(row["cpu_pct"].toDouble(),'f',1) : "—",-8)
+                .arg(row.contains("pss_kib") ? QString::number(row["pss_kib"].toDouble()/1024,'f',1) : "—",-10)
+                .arg(row["roudi_pss_kib"].toInt()>0 ? QString("%1 / %2")
+                     .arg(row["roudi_cpu_pct"].toDouble(),0,'f',1).arg(row["roudi_pss_kib"].toDouble()/1024,0,'f',1) : "—");
         }
         report_->setPlainText(text.join('\n'));
         drawBenchmark(rows);
@@ -1471,8 +1572,9 @@ class Dashboard final : public QMainWindow
         renderImage(chart_,bitmap);
     }
 
+    const bool redisAvailable_=!QStandardPaths::findExecutable("redis-server").isEmpty()
+                            && !QStandardPaths::findExecutable("redis-cli").isEmpty();
     QString root_,binary_,runs_,sourceFile_,roudi_,mode_,current_,control_,shownScenario_,radarLegend_,lidarFrame_;
-    QJsonObject presets_;
     QString pendingManifest_,sceneRates_;
     QByteArray processOutput_,lastReport_;
     std::unique_ptr<drive::Dataset> dataset_;
@@ -1492,10 +1594,10 @@ class Dashboard final : public QMainWindow
     uint64_t firstUtc_=0,endUtc_=0,nextPublisher_=0,nextMonitor_=0,commandId_=0;
     std::array<QDockWidget*,5> docks_{};
     QMenu* viewMenu_;
-    QCheckBox *record_,*repeating_;
+    QCheckBox *record_,*repeating_,*alignSource_;
     QComboBox* speed_;
     QLabel *status_,*source_,*camera_,*lidar_,*radar_,*radarTitle_,*pose_,*frameLabel_,*sensorStatus_,*chart_;
-    QPushButton *run_,*pause_,*stop_,*stress_,*pool_,*bench_,*continuous_,*recovery_,*regression_,*folder_,*historyRefresh_;
+    QPushButton *storage_,*run_,*pause_,*stop_,*stress_,*pool_,*bench_,*continuous_,*recovery_,*regression_,*folder_,*historyRefresh_;
     QAction* useRecording_;
     QToolButton *datasetButton_,*faults_;
     QPlainTextEdit *report_,*logs_,*processLogs_,*redisLogs_;
@@ -1514,7 +1616,7 @@ int showWindow(QWidget& window)
     window.show();
     const auto shot = argument("--screenshot");
     if (!shot.isEmpty())
-        QTimer::singleShot(1300, &window, [&window, shot] {
+        QTimer::singleShot(QCoreApplication::arguments().contains("--demo") ? 6500 : 1300, &window, [&window, shot] {
             if (window.grab().save(shot)) window.close();
             else QApplication::exit(1);
         });

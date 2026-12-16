@@ -1,6 +1,6 @@
 #include "console_views.hpp"
 #include "telemetry_table.hpp"
-#include "sr_view.hpp"
+#include "bev_view.hpp"
 #include "drive/scene.hpp"
 #include "drive/fusion.hpp"
 
@@ -69,9 +69,10 @@ QString portName(const QString& runtime)
     if (name == "vision") return "视觉处理";
     if (name == "cloud") return "点云处理";
     if (name == "radar") return "毫米波处理";
+    if (name == "vehicle") return "车辆状态处理";
     if (name == "fusion") return "时空融合与跟踪";
     if (name == "planning") return "离线风险判断";
-    if (name == "scene") return "SR 订阅者";
+    if (name == "scene") return "业务汇总订阅";
     if (name == "record") return "录制";
     if (name == "monitor") return "监控";
     if (name == "inspect") return "内省采集";
@@ -92,7 +93,7 @@ QString topicName(const QString& stream)
     if (stream == "radar_summary") return "雷达结果";
     if (stream == "pose") return "定位结果";
     if (stream == "tracks") return "融合目标";
-    if (stream == "decision") return "决策结果";
+    if (stream == "decision") return "模拟风险";
     if (stream == "stress") return "压力测试";
     return stream;
 }
@@ -109,63 +110,6 @@ QString byteSize(double count)
 
 namespace
 {
-struct Coordinates
-{
-    QRectF area;
-    double scale;
-    double back,front,side;
-    QPointF point(double x, double y) const
-    {
-        return area.center() + QPointF(-y*scale,-(x-(front+back)/2)*scale);
-    }
-    QRectF grid() const
-    {
-        return {point(front,side),point(back,-side)};
-    }
-};
-
-Coordinates coordinates(const QRectF& rect,bool surround=false)
-{
-    const auto area = rect.adjusted(21,19,-35,-20);
-    const double back=surround ? -54 : -12, front=58, side=surround ? 48 : 29;
-    return {area,std::max(0.5,std::min(area.width()/(2*side),area.height()/(front-back))),back,front,side};
-}
-
-void drawGrid(QPainter& p, const Coordinates& c)
-{
-    const auto range = c.grid();
-    p.setPen(QPen(QColor("#294756"),1));
-    p.setBrush(QColor("#122837"));
-    p.drawRect(range);
-    for (int x=int(std::ceil(c.back/10))*10;x<c.front;x+=10)
-    {
-        p.setPen(QPen(QColor(x==0 ? "#61818d" : "#25414f"),1));
-        p.drawLine(c.point(x,c.side),c.point(x,-c.side));
-        p.setPen(QColor("#9fb9c0"));
-        p.drawText(c.point(x,-c.side)+QPointF(6,4),QString::number(x)+" m");
-    }
-    p.setPen(QPen(QColor("#25414f"),1));
-    for (int y=int(std::ceil(-c.side/10))*10;y<c.side;y+=10) p.drawLine(c.point(c.front,y),c.point(c.back,y));
-    p.setPen(QPen(QColor("#587583"),1,Qt::DashLine));
-    p.drawLine(c.point(c.front,0),c.point(c.back,0));
-}
-void ego(QPainter& p,const Coordinates& c)
-{
-    const auto center = c.point(0,0);
-    p.setPen(QPen(QColor("#e0f1f5"),1.4));
-    p.setBrush(QColor("#29687d"));
-    // Diagram marker for the ego origin and heading.
-    p.drawRoundedRect(QRectF(center-QPointF(1.25*c.scale,2.6*c.scale),
-                            QSizeF(2.5*c.scale,5.2*c.scale)),3,3);
-    p.drawLine(center-QPointF(0,5*c.scale),center-QPointF(0,2.8*c.scale));
-    p.drawLine(center-QPointF(0,5*c.scale),center-QPointF(-3,4*c.scale));
-    p.drawLine(center-QPointF(0,5*c.scale),center-QPointF(3,4*c.scale));
-}
-QColor radarColor(double speed)
-{
-    return speed < -0.4 ? QColor("#47d9e2") : speed > 0.4 ? QColor("#ffab70") : QColor("#d0db9c");
-}
-
 QWidget* tabPage(QTabWidget* tabs,const QString& name,QVBoxLayout*& out)
 {
     auto* panel=new QWidget(tabs);
@@ -244,245 +188,135 @@ QString displayValue(const QJsonObject& o, const char* key, int decimals=0)
 }
 
 quint64 utc(const QJsonObject& o) { return o.value("utc_us").toInteger(); }
-quint64 distance(quint64 a,quint64 b) { return a >= b ? a-b : b-a; }
 } // namespace
-
-QImage radarImage(const QByteArray& packet)
-{
-    QImage image(750,470,QImage::Format_RGB32);
-    image.fill(QColor("#112635"));
-    QPainter paint(&image);
-    paint.setRenderHint(QPainter::Antialiasing);
-    const auto c = coordinates(QRectF(image.rect()),true);
-    drawGrid(paint,c);
-    try
-    {
-        const auto count = drive::radarCount(packet.constData(),static_cast<size_t>(packet.size()));
-        paint.setClipRect(c.grid());
-        for (size_t i=0; i<count; ++i)
-        {
-            drive::RadarPoint point{};
-            std::memcpy(&point,packet.constData()+8+i*sizeof(point),sizeof(point));
-            if (!std::isfinite(point.x) || !std::isfinite(point.y) || !std::isfinite(point.radial)) continue;
-            paint.setPen(QPen(radarColor(point.radial),2.4,Qt::SolidLine,Qt::RoundCap));
-            paint.drawPoint(c.point(point.x,point.y));
-        }
-        paint.setClipping(false);
-        ego(paint,c);
-    }
-    catch (const std::exception&)
-    {
-        paint.setPen(Qt::white);
-        paint.drawText(image.rect(),Qt::AlignCenter,"雷达载荷格式错误");
-    }
-    paint.end();
-    return image;
-}
-
-class RoadView final : public QWidget
-{
-  public:
-    explicit RoadView(QWidget* parent = nullptr) : QWidget(parent)
-    {
-        setMinimumSize(330,168);
-        setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
-    }
-    void show(const QJsonArray& lidar,const QJsonArray& radar,bool speed,
-              const QJsonArray& truth,const drive::Vehicle& reference,bool showTruth)
-    {
-        lidar_=lidar;
-        radar_=radar;
-        speed_=speed;
-        truth_=truth;
-        reference_=reference;
-        showTruth_=showTruth;
-        update();
-    }
-  private:
-    void paintEvent(QPaintEvent*) override
-    {
-        QPainter paint(this);
-        paint.setRenderHint(QPainter::Antialiasing);
-        paint.fillRect(rect(),QColor("#0d1f2a"));
-        const auto c = coordinates(QRectF(rect()).adjusted(0,0,0,-10));
-        drawGrid(paint,c);
-        paint.setClipRect(c.grid());
-        paint.setPen(Qt::NoPen);
-        for (const auto cell : lidar_)
-        {
-            const auto p = cell.toArray();
-            if (p.size()!=4 || p[0].isNull() || p[1].isNull()) continue;
-            QColor fill("#87a9f5");
-            fill.setAlpha(45+int(std::min(140.0,p[3].toDouble()*2.0)));
-            paint.setBrush(fill);
-            const auto center = c.point(p[0].toDouble(),p[1].toDouble());
-            paint.drawRect(QRectF(center-QPointF(c.scale/2,c.scale/2),QSizeF(c.scale,c.scale)));
-        }
-        paint.setPen(QPen(QColor("#b3c9d2"),1.1,Qt::DashLine));
-        const auto forward=std::min(c.front,double(drive::FRONT_LIMIT_M));
-        const auto width=drive::FRONT_HALF_WIDTH_M;
-        paint.drawLine(c.point(drive::FRONT_START_M,width),c.point(forward,width));
-        paint.drawLine(c.point(drive::FRONT_START_M,-width),c.point(forward,-width));
-        for (const auto item : radar_)
-        {
-            const auto p = item.toArray();
-            if (p.size()!=4 || p[0].isNull() || p[1].isNull()) continue;
-            paint.setPen(QPen(speed_ ? radarColor(p[3].toDouble()) : QColor("#47d9e2"),2.5,Qt::SolidLine,Qt::RoundCap));
-            paint.drawPoint(c.point(p[0].toDouble(),p[1].toDouble()));
-        }
-        if (showTruth_)
-        {
-            const auto local = [&](double x,double y) {
-                const auto dx=x-reference_.x,dy=y-reference_.y;
-                const auto cosine=std::cos(reference_.yaw),sine=std::sin(reference_.yaw);
-                return QPointF(cosine*dx+sine*dy,-sine*dx+cosine*dy);
-            };
-            paint.setBrush(Qt::NoBrush);
-            const auto anchor = c.grid();
-            for (const auto item : truth_)
-            {
-                const auto box = item.toObject();
-                const auto position = local(box["x"].toDouble(),box["y"].toDouble());
-                const auto center = c.point(position.x(),position.y());
-                if (!anchor.contains(center)) continue;
-                const bool person = box["class"].toString().contains("pedestrian");
-                const auto yaw = box["yaw"].toDouble()-reference_.yaw;
-                const double length = box["l"].toDouble()/2,width = box["w"].toDouble()/2;
-                QPolygonF rectangle;
-                for (const auto sign : {QPointF(-1,-1),QPointF(1,-1),QPointF(1,1),QPointF(-1,1)})
-                {
-                    const auto x=length*sign.x(),y=width*sign.y();
-                    rectangle.append(c.point(position.x()+x*std::cos(yaw)-y*std::sin(yaw),
-                                             position.y()+x*std::sin(yaw)+y*std::cos(yaw)));
-                }
-                paint.setPen(QPen(person ? QColor("#f8df97") : QColor("#fde1ad"),1.25,Qt::DashLine));
-                paint.drawPolygon(rectangle);
-                if (position.x()<30 && std::abs(position.y())<20)
-                    paint.drawText(center+QPointF(3,-4),person ? "行人" : "车辆");
-            }
-        }
-        paint.setClipping(false);
-        ego(paint,c);
-        paint.setPen(QColor("#9bb8c2"));
-        paint.drawText(QPoint(15,height()-9),"自车坐标  ·  前方朝上  ·  线内为前向统计区域");
-        if (lidar_.isEmpty() && radar_.isEmpty())
-        {
-            paint.setPen(QColor("#e6f2f3"));
-            paint.drawText(c.area,Qt::AlignCenter,"运行真实数据后，显示订阅端处理结果");
-        }
-    }
-
-    QJsonArray lidar_,radar_,truth_;
-    bool speed_=false,showTruth_=false;
-    drive::Vehicle reference_{};
-};
 
 SubscriberPanel::SubscriberPanel(QWidget* parent) : QWidget(parent)
 {
-    auto* layout = new QVBoxLayout(this);
-    clock_ = new QLabel("等待读取 iceoryx 业务主题");
-    layout->addWidget(clock_);
-    tabs_ = new QTabWidget(this);
+    auto* layout=new QVBoxLayout(this);
+    layout->setContentsMargins(6,4,6,4);
+    auto* heading=new QHBoxLayout;
+    clock_=new QLabel("等待业务输出");
+    timeline_=new QLabel;
+    heading->addWidget(clock_,1);
+    heading->addWidget(timeline_);
+    layout->addLayout(heading);
+    tabs_=new QTabWidget;
     tabs_->setObjectName("viewMode");
     layout->addWidget(tabs_,1);
-
     QVBoxLayout* overview;
-    tabPage(tabs_,"3D SR",overview);
-    auto* layerBar=new QHBoxLayout;
-    layers_=new QComboBox;
-    layers_->addItem("实测感知","perception");
-    layers_->addItem("官方标注参考","reference");
-    layerBar->addWidget(layers_);
-    layerBar->addStretch();
-    auto* gestures=new QLabel("拖动旋转 · 滚轮缩放 · 双击复位");
-    gestures->setProperty("muted",true);
-    layerBar->addWidget(gestures);
-    overview->addLayout(layerBar);
-    auto* columns = new QHBoxLayout;
-    scene_ = new SrView;
-    columns->addWidget(scene_,4);
+    tabPage(tabs_,"点云俯视",overview);
+    overview->setContentsMargins(6,5,6,4);
+    auto* columns=new QHBoxLayout;
+    overview->addLayout(columns,1);
+    auto* left=new QVBoxLayout;
+    columns->addLayout(left,3);
+    auto* controls=new QHBoxLayout;
+    left->addLayout(controls);
+    allClusters_=new QCheckBox("跟踪中心");
+    allClusters_->setToolTip("白圈仅显示同帧、累计命中至少 3 次的聚类中心");
+    controls->addWidget(allClusters_);
+    controls->addStretch();
+    auto* expand=new QPushButton("放大");
+    expand->setObjectName("bevExpand");
+    controls->addWidget(expand);
+    scene_=new BevView;
+    scene_->setObjectName("bevCanvas");
+    left->addWidget(scene_,1);
+    connect(expand,&QPushButton::clicked,this,[this,left] {
+        QDialog dialog(this);
+        dialog.setWindowTitle("点云俯视 · 车体坐标");
+        auto* large=new QVBoxLayout(&dialog);
+        large->addWidget(scene_,1);
+        auto* close=new QPushButton("返回  Esc");
+        large->addWidget(close,0,Qt::AlignRight);
+        connect(close,&QPushButton::clicked,&dialog,&QDialog::reject);
+        dialog.setWindowState(Qt::WindowFullScreen);
+        dialog.exec();
+        left->insertWidget(1,scene_,1);
+        scene_->show();
+    });
+    legend_=new QLabel;
+    legend_->setObjectName("bevLegend");
+    legend_->setWordWrap(true);
+    left->addWidget(legend_);
     auto* cards=new QWidget;
-    auto* aside = new QVBoxLayout(cards);
-    aside->setContentsMargins(0,0,0,0);
-    vision_=card(aside,"视觉检测");
+    auto* aside=new QVBoxLayout(cards);
+    aside->setContentsMargins(0,0,2,0);
+    aside->setSpacing(4);
     thumbnail_=new QLabel("等待视觉结果");
+    thumbnail_->setFixedHeight(132);
     thumbnail_->setAlignment(Qt::AlignCenter);
-    thumbnail_->setFixedHeight(108);
     thumbnail_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Fixed);
     thumbnail_->setProperty("screen",true);
     aside->addWidget(thumbnail_);
-    cloud_=card(aside,"LiDAR 点云聚类");
-    radar_=card(aside,"毫米波径向速度");
-    pose_=card(aside,"底盘定位与对齐");
-    decision_=card(aside,"前向风险判断");
+    const auto metric=[aside](const QString& title) {
+        auto* frame=new QWidget;
+        frame->setProperty("card",true);
+        auto* row=new QHBoxLayout(frame);
+        row->setContentsMargins(8,6,6,6);
+        auto* label=new QLabel(title);
+        label->setProperty("muted",true);
+        label->setMinimumWidth(56);
+        row->addWidget(label,0,Qt::AlignTop);
+        auto* value=new QLabel("—");
+        value->setWordWrap(true);
+        row->addWidget(value,1);
+        aside->addWidget(frame);
+        return value;
+    };
+    vision_=metric("相机处理");
+    cloud_=metric("点云筛选");
+    radar_=metric("雷达强度");
+    pose_=metric("最新位姿");
+    decision_=metric("模拟规则");
     aside->addStretch();
     auto* scroller=new QScrollArea;
     scroller->setWidgetResizable(true);
-    scroller->setFrameShape(QFrame::NoFrame);
-    scroller->setMinimumWidth(170);
     scroller->setWidget(cards);
-    columns->addWidget(scroller,1);
-    overview->addLayout(columns,1);
-    legend_ = new QLabel;
-    legend_->setWordWrap(true);
-    overview->addWidget(legend_);
+    scroller->setMinimumWidth(180);
+    columns->addWidget(scroller,2);
     timing_=new QLabel;
     timing_->setWordWrap(true);
+    timing_->setObjectName("bevTiming");
     overview->addWidget(timing_);
-
-    QVBoxLayout* planar;
-    tabPage(tabs_,"二维俯视",planar);
-    road_=new RoadView;
-    planar->addWidget(road_,1);
-    planarStatus_=new QLabel;
-    planar->addWidget(planarStatus_);
-    showLabels_=new QCheckBox("叠加数据集标注（参考层）");
-    showLabels_->setChecked(false);
-    planar->addWidget(showLabels_);
-    QVBoxLayout* targetLayout;
-    tabPage(tabs_,"融合目标明细",targetLayout);
+    QVBoxLayout* polar;
+    tabPage(tabs_,"雷达回波",polar);
+    radarView_=new BevView;
+    polar->addWidget(radarView_,1);
+    radarStatus_=new QLabel;
+    radarStatus_->setWordWrap(true);
+    polar->addWidget(radarStatus_);
+    QVBoxLayout* list;
+    tabPage(tabs_,"融合明细",list);
     targetStatus_=new QLabel;
     targetStatus_->setWordWrap(true);
-    targetLayout->addWidget(targetStatus_);
-    targets_=table(this,{"跟踪 ID","类别","前向 / 横向 (m)","纵向速度 (m/s)","雷达径向 (m/s)","观测来源"});
-    targetLayout->addWidget(targets_,1);
+    list->addWidget(targetStatus_);
+    targets_=table(this,{"ID","相机类别","前向 / 左向 (m)","纵向估速 (m/s)","回波强度","累计命中"});
+    list->addWidget(targets_,1);
     QVBoxLayout* raw;
-    tabPage(tabs_,"原始订阅快照",raw);
-    auto* provenance = new QLabel("scene 进程从 iceoryx 取样后保存的 JSON，包含采集时间、序号和处理结果。");
-    provenance->setWordWrap(true);
-    raw->addWidget(provenance);
+    tabPage(tabs_,"订阅快照",raw);
+    auto* note=new QLabel("scene 的业务结果，含采集时间戳。数组预览已截短，完整快照见 scene.json。");
+    note->setWordWrap(true);
+    raw->addWidget(note);
     raw_=new QPlainTextEdit;
     raw_->setReadOnly(true);
     raw_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
     raw->addWidget(raw_,1);
-
-    timeline_=new QLabel("等待采样");
-    layout->addWidget(timeline_);
-    connect(layers_,&QComboBox::currentIndexChanged,this,[this] { display(latest_); });
-    connect(showLabels_,&QCheckBox::toggled,this,[this] { display(latest_); });
+    connect(allClusters_,&QCheckBox::toggled,this,[this] { display(latest_); });
     connect(tabs_,&QTabWidget::currentChanged,this,[this] { display(latest_); });
+    display({});
 }
 
-void SubscriberPanel::loadDataset(const QString& manifest,const drive::Dataset* source,const std::vector<drive::Event>& states)
+quint64 SubscriberPanel::sourceTime(quint64 stamp) const
 {
-    annotations_=manifest.isEmpty() ? QJsonArray{} :
-        object(readFile(fileIn(QFileInfo(manifest).absolutePath(),"annotations.json")))["frames"].toArray();
-    showLabels_->setVisible(!annotations_.empty());
-    if (annotations_.empty()) layers_->setCurrentIndex(0);
-    layers_->setItemData(1,annotations_.empty() ? QVariant(0) : QVariant{},Qt::UserRole-1);
-    states_.clear();
-    for (const auto& event : states)
-    {
-        if (!source || annotations_.empty() || event.size!=sizeof(drive::Vehicle)) continue;
-        drive::Vehicle pose{};
-        source->read(event,&pose);
-        states_.push_back({event.stamp,pose});
-    }
-    display(latest_);
+    // The publisher adds one period per replay loop. Previews use source timestamps.
+    return period_ && stamp>=start_ ? start_+(stamp-start_)%period_ : stamp;
 }
 
-void SubscriberPanel::refresh(const QString& directory,bool active)
+void SubscriberPanel::refresh(const QString& directory,bool active,quint64 start,quint64 period)
 {
+    start_=start;
+    period_=period;
     if (current_ != directory)
     {
         current_=directory;
@@ -573,285 +407,139 @@ void SubscriberPanel::seekTime(quint64 time)
     if (active_ || snapshots_.isEmpty()) return;
     const auto upper=std::upper_bound(snapshots_.cbegin(),snapshots_.cend(),time,
         [](quint64 value,const Snapshot& sample) { return value<sample.time; });
-    if (upper==snapshots_.cbegin())
+    if (upper==snapshots_.cbegin() || time-(upper-1)->time>500000)
     {
         shownSnapshot_=-1;
         display({});
-        timeline_->setText("此时刻尚无订阅结果");
+        timeline_->setText("该时刻无近期订阅快照");
         return;
     }
     selectHistory(int(upper-snapshots_.cbegin())-1);
 }
 
-void SubscriberPanel::selectLayer(const QString& layer)
-{
-    const auto index=layers_->findData(layer);
-    if (index>=0) layers_->setCurrentIndex(index);
-}
-
 void SubscriberPanel::showRaw() { tabs_->setCurrentIndex(3); }
-
-bool SubscriberPanel::measuredPose(quint64 stamp,drive::Vehicle& pose) const
-{
-    if (!stamp || states_.empty()) return false;
-    auto nearest=std::lower_bound(states_.begin(),states_.end(),stamp,
-        [](const TimedPose& item,quint64 time){return item.time<time;});
-    if (nearest==states_.end() || (nearest!=states_.begin() &&
-        distance(std::prev(nearest)->time,stamp)<distance(nearest->time,stamp))) --nearest;
-    if (distance(nearest->time,stamp)>100000) return false;
-    pose=nearest->data;
-    return true;
-}
-
-QJsonArray SubscriberPanel::referenceObjects(quint64 stamp,quint64& gap) const
-{
-    QJsonObject before,after;
-    for (const auto value : annotations_)
-    {
-        const auto frame=value.toObject();
-        if (utc(frame)<=stamp) before=frame;
-        if (utc(frame)>=stamp) { after=frame; break; }
-    }
-    const auto a=utc(before),b=utc(after);
-    const bool useBefore=!b || (a && stamp-a<=b-stamp);
-    const auto nearest=useBefore ? a : b;
-    if (!nearest || distance(nearest,stamp)>300000) return {};
-    gap=distance(nearest,stamp);
-    const auto base=useBefore ? before["boxes"].toArray() : after["boxes"].toArray();
-    if (!a || !b || b<=a || b-a>550000) return base;
-
-    QHash<QString,QJsonObject> match;
-    for (const auto entry : (useBefore ? after["boxes"].toArray() : before["boxes"].toArray()))
-    {
-        const auto obj=entry.toObject();
-        const auto id=obj["id"].toString();
-        if (!id.isEmpty()) match.insert(id,obj);
-    }
-    const auto blend=double(gap)/double(b-a);
-    QJsonArray result;
-    for (const auto entry : base)
-    {
-        auto box=entry.toObject();
-        const auto other=match.value(box["id"].toString());
-        if (!other.isEmpty())
-        {
-            for (const auto axis : {"x","y","z"})
-                box[axis]=box[axis].toDouble()+blend*(other[axis].toDouble()-box[axis].toDouble());
-            const auto angle=box["yaw"].toDouble();
-            box["yaw"]=angle+blend*std::remainder(other["yaw"].toDouble()-angle,6.283185307179586);
-        }
-        result.append(box);
-    }
-    return result;
-}
 
 void SubscriberPanel::display(const QByteArray& row)
 {
     latest_=row;
-    const auto snapshot=object(row);
-    const auto streams=snapshot["streams"].toObject();
-    const auto vision=streams["vision"].toObject(),cloud=streams["cloud"].toObject(),
-               radar=streams["radar_summary"].toObject(),pose=streams["pose"].toObject(),
-               decision=streams["decision"].toObject(),tracks=streams["tracks"].toObject();
+    auto snapshot=object(row);
+    auto streams=snapshot["streams"].toObject();
+    const auto cloud=streams["cloud"].toObject(),radar=streams["radar_summary"].toObject();
+    const auto pose=streams["pose"].toObject(),decision=streams["decision"].toObject();
+    const auto tracks=streams["tracks"].toObject(),vision=streams["vision"].toObject();
+    const auto cameraTime=quint64(tracks["camera_us"].toInteger());
+    sourceStamps_={sourceTime(utc(vision)),sourceTime(utc(cloud)),sourceTime(utc(radar)),sourceTime(utc(pose))};
+    clock_->setText(streams.empty() ? "等待读取业务输出" :
+        QString("scene · PID %1   %2 / 6 路输出").arg(snapshot["observer_pid"].toInteger()).arg(streams.size()));
     if (tabs_->currentIndex()==3)
     {
-        const QString pretty=QString::fromUtf8(QJsonDocument(snapshot).toJson());
-        if (raw_->toPlainText()!=pretty) raw_->setPlainText(pretty);
-    }
-
-    const bool fused=snapshot["schema"].toInt()>=2;
-    const bool sameDecision=utc(tracks) && utc(tracks)==utc(decision) && tracks["seq"]==decision["seq"];
-    const auto objects=tracks["objects"].toArray();
-    const auto warnId=sameDecision && decision["count"].toInt()==2 ? decision["track_id"].toInt() : 0;
-    const auto label=[](const QString& type) {
-        if (type=="person") return QString("行人");
-        if (type=="car") return QString("小汽车");
-        if (type=="bus") return QString("客车");
-        if (type=="truck") return QString("卡车");
-        if (type=="bicycle") return QString("自行车");
-        if (type=="motorcycle") return QString("摩托车");
-        return QString("障碍物");
-    };
-    clock_->setText(streams.empty() ? "等待读取 iceoryx 业务主题"
-                     : QString("SR 订阅进程 PID %1  ·  %2 / %3 路业务输出%4")
-                         .arg(snapshot["observer_pid"].toInteger()).arg(streams.size()).arg(fused ? 6 : 5)
-                         .arg(active_ ? "  ·  实时" : "  ·  运行记录"));
-    vision_->setText(vision.empty() ? "等待相机处理" : fused
-        ? vision["model"].isString() ? QString("NanoDet · %1 个检测框").arg(displayValue(vision,"count")) : "模型停用 · 相机预览"
-        : QString("V3.0 亮度 %1").arg(displayValue(vision,"a",1)));
-    cloud_->setText(cloud.empty() ? "等待点云处理" : QString("%1 个聚类 · %2 个非地面点")
-                    .arg(cloud["obstacles"].toArray().size()).arg(displayValue(cloud,"count")));
-    radar_->setText(radar.empty() ? "等待雷达处理" : QString("%1 个回波 · %2 个关联目标")
-                    .arg(displayValue(radar,"count")).arg(std::count_if(objects.begin(),objects.end(),[](const QJsonValue& item) {
-                        return item.toObject()["flags"].toInt() & drive::TRACK_RADAR;
-                    })));
-    pose_->setText(pose.empty() ? "等待底盘位姿" : QString("%1 km/h   ·   航向 %2°")
-                   .arg(pose["speed"].toDouble()*3.6,0,'f',1).arg(pose["yaw"].toDouble()*180/3.141592653589793,0,'f',1));
-    if (fused && sameDecision)
-    {
-        const QStringList labels{"位姿缺失","走廊内无告警","前向风险提示"};
-        QString value=labels.value(decision["count"].toInt(),"未知诊断码");
-        if (decision["track_id"].toInt()>0)
+        // Do not pretty-print tens of thousands of coordinates every refresh.
+        for (const auto& key:streams.keys())
         {
-            value+=QString(" · #%1 · %2 m").arg(decision["track_id"].toInt()).arg(decision["a"].toDouble(),0,'f',1);
-            if (decision["ttc_s"].isDouble()) value+=QString(" · TTC %1 s").arg(decision["ttc_s"].toDouble(),0,'f',1);
-        }
-        decision_->setText(value);
-    }
-    else
-    {
-        const QStringList labels{"等待输入对齐","前向规则未命中","前向近点命中"};
-        decision_->setText(fused || decision.empty() ? "等待同帧决策" : labels.value(decision["count"].toInt()));
-    }
-
-    if (tabs_->currentIndex()==0)
-    {
-        const auto thumb=vision["thumbnail"].toObject();
-        const auto w=thumb["w"].toInt(),h=thumb["h"].toInt();
-        const auto gray=QByteArray::fromHex(thumb["gray_hex"].toString().toLatin1());
-        if (w>0 && w<=320 && h>0 && h<=240 && gray.size()==w*h)
-        {
-            const QImage image(reinterpret_cast<const uchar*>(gray.constData()),w,h,w,QImage::Format_Grayscale8);
-            auto bitmap=QPixmap::fromImage(image).scaled(thumbnail_->size(),Qt::KeepAspectRatio,Qt::SmoothTransformation);
-            QPainter painter(&bitmap);
-            painter.setPen(QPen(QColor("#67f3d2"),1.25));
-            const auto sx=bitmap.width()/std::max(1.0,vision["image_w"].toDouble());
-            const auto sy=bitmap.height()/std::max(1.0,vision["image_h"].toDouble());
-            for (const auto item : vision["detections"].toArray())
+            auto item=streams[key].toObject();
+            item.remove("thumbnail");
+            for (const auto& field:{"points","objects","history"})
             {
-                const auto d=item.toObject();
-                const QPointF a(d["left"].toDouble()*sx,d["top"].toDouble()*sy);
-                const QPointF b(d["right"].toDouble()*sx,d["bottom"].toDouble()*sy);
-                painter.drawRect(QRectF(a,b));
+                auto a=item[field].toArray();
+                if (a.size()<=5) continue;
+                QJsonArray head;
+                for (int i=0;i<5;++i) head.append(a[i]);
+                item[QString(field)+"_total"]=a.size();
+                item[field]=head;
             }
-            painter.end();
-            thumbnail_->setPixmap(bitmap);
+            streams[key]=item;
         }
-        else
-        {
-            thumbnail_->clear();
-            thumbnail_->setText("等待视觉结果");
-        }
+        snapshot["streams"]=streams;
+        const int scroll=raw_->verticalScrollBar()->value();
+        raw_->setPlainText(QString::fromUtf8(QJsonDocument(snapshot).toJson()));
+        raw_->verticalScrollBar()->setValue(scroll);
+        return;
     }
-
-    const auto ref=utc(tracks) ? utc(tracks) : utc(pose) ? utc(pose) : utc(cloud);
-    const auto age=[ref](quint64 stamp) {
-        return ref && stamp ? QString::number((double(stamp)-double(ref))/1000,'f',1)+" ms" : "—";
-    };
-    const auto syncFlags=tracks["flags"].toInt();
-    const auto synchronization=QString("以 LiDAR 帧为基准 · 相机 %1 · 雷达 %2 · 底盘 %3")
-        .arg(age(tracks["camera_us"].toInteger()),age(tracks["radar_us"].toInteger()),
-             tracks["pose_valid"].toBool() ? "已匹配" : "缺失")
-        +(syncFlags & drive::SYNC_CALIBRATED ? QString{} : " · 缺少相机外参")
-        +(syncFlags & drive::SYNC_DEADLINE ? " · 等待超时" : "");
+    if (tabs_->currentIndex()==1)
+    {
+        radarView_->showFrame(streams,true,false);
+        radarStatus_->setText(radar["calibrated"].toBool() ?
+            QString("Navtech #%1 · UTC %2 µs · %3 个强度峰 · 最近 %4 m · 峰值只表示反射强度")
+              .arg(displayValue(radar,"seq"),displayValue(radar,"utc_us"),displayValue(radar,"count"),
+                   radar["a"].toDouble(-1)>=0 ? displayValue(radar,"a",2) : "—")
+            : "等待标定后的雷达回波");
+        return;
+    }
+    const auto objects=tracks["objects"].toArray();
     if (tabs_->currentIndex()==2)
     {
+        targetStatus_->setText(QString("融合帧 #%1 · %2 个点云聚类 · 速度由轨迹估计，类别取自相机关联，未使用标注")
+                               .arg(displayValue(tracks,"seq")).arg(objects.size()));
         Rows data;
-        for (const auto item : objects)
+        for (const auto item:objects)
         {
             const auto target=item.toObject();
-            const auto flags=target["flags"].toInt();
-            const auto id=target["id"].toInt();
-            data.append({id>0 ? QString("#%1%2").arg(id).arg(id==warnId ? " · 风险" : flags & drive::TRACK_CONFIRMED ? "" : " · 单帧") : "—",
-                         label(target["class"].toString()),
-                         QString("%1 / %2").arg(displayValue(target,"x",1),displayValue(target,"y",1)),
-                         displayValue(target,"vx_mps",1),displayValue(target,"radial_mps",1),
-                         QString("LiDAR")+(flags & drive::TRACK_CAMERA ? " + 相机" : "")
-                                         +(flags & drive::TRACK_RADAR ? " + 雷达" : "")});
+            data.append({target["id"].toInt()>0 ? displayValue(target,"id") : "—",
+                         target["flags"].toInt() & drive::TRACK_CAMERA ? target["class"].toString() : "—",
+                         displayValue(target,"x",1)+" / "+displayValue(target,"y",1),
+                         displayValue(target,"vx_mps",1),displayValue(target,"radar_power",2),
+                         displayValue(target,"hits")});
         }
-        targetStatus_->setText(tracks.isEmpty() ? "等待融合进程发布三维目标" : synchronization);
         fill(targets_,data);
         return;
     }
-    if (tabs_->currentIndex()==3) return;
-
-    quint64 closest=0;
-    drive::Vehicle reference{};
-    const bool hasReference=measuredPose(ref,reference);
-    const auto labels=hasReference ? referenceObjects(ref,closest) : QJsonArray{};
-    const auto layer=layers_->currentData().toString();
-    const bool velocity=radar["radial_velocity"].toBool();
-    if (tabs_->currentIndex()==1)
-    {
-        road_->show(cloud["points"].toArray(),radar["points"].toArray(),velocity,labels,reference,showLabels_->isChecked());
-        planarStatus_->setText(QString("传感器帧时间相对当前 LiDAR 融合帧 · LiDAR %1 · 毫米波 %2")
-                              .arg(age(utc(cloud)),age(utc(radar))));
-        return;
-    }
-    legend_->setText(layer=="reference" ? "官方标注参考层 · 来自数据集关键帧" :
-        "车形来自相机识别与 LiDAR 关联 · 青色框为未分类障碍 · 橙色为前向风险目标");
-    timing_->setText(layer=="reference" ? QString("标注关键帧时间差 %1").arg(labels.empty() ? "—" : QString::number(closest/1000)+" ms")
-        : fused ? synchronization : "V3.0 归档 · 原点云聚类");
-
-    SrFrame frame;
-    frame.doppler=velocity;
-    frame.hasData=fused ? !tracks.empty() : !streams.empty();
-    frame.live=active_;
-    frame.heightGrid=cloud["height_grid"].toBool();
-    frame.speed=tracks["speed"].isDouble() ? tracks["speed"].toDouble()*3.6
-        : pose["speed"].isDouble() ? pose["speed"].toDouble()*3.6 : -1;
-    frame.nearest=!fused ? cloud["a"].toDouble(-1) : -1;
-    frame.decision=(!fused || sameDecision) && layer!="reference" ? decision["count"].toInt(-1) : -1;
-    const auto worldToView=[&](double x,double y,double z) {
-        const auto dx=x-reference.x,dy=y-reference.y;
-        const auto c=std::cos(reference.yaw),s=std::sin(reference.yaw);
-        return QVector3D(c*dx+s*dy,-s*dx+c*dy,z-reference.z);
+    const auto ref=utc(cloud);
+    const auto age=[ref](quint64 t) {
+        return t && ref ? QString::number((qint64(t)-qint64(ref))/1000.,'f',1)+" ms" : QString("—");
     };
-    const auto samples=[](const QJsonArray& points,std::vector<SrSample>& output) {
-        output.reserve(points.size());
-        for (const auto point : points)
-        {
-            const auto xyz=point.toArray();
-            if (xyz.size()!=4 || !xyz[0].isDouble() || !xyz[1].isDouble() || !xyz[2].isDouble()) continue;
-            output.push_back({QVector3D(xyz[0].toDouble(),xyz[1].toDouble(),xyz[2].toDouble()),float(xyz[3].toDouble())});
-        }
-    };
-    if (layer!="reference")
+    scene_->showFrame(streams,false,allClusters_->isChecked());
+    legend_->setText(cloud.isEmpty() ? "等待点云 · 颜色表示高度" :
+        cloud["point_format"]!="xyzi" ? "旧快照未保存实测点，请重新回放" :
+        QString("高度分色 · 青线为历史轨迹%1%2")
+        .arg(scene_->radarAligned() ? " · 红点为雷达峰" : "")
+        .arg(allClusters_->isChecked() ? " · 白圈为聚类中心" : ""));
+    const bool same=ref && utc(tracks)==ref && cloud["seq"]==tracks["seq"];
+    timing_->setText(QString("LiDAR #%1  ·  相机 %2  ·  雷达 %3  ·  位姿%4%5")
+        .arg(displayValue(cloud,"seq"),same && cameraTime && cameraTime==utc(vision) ? age(cameraTime) : "未对齐",
+             scene_->radarAligned() ? age(utc(radar)) : "未叠加",
+             same && tracks["pose_valid"].toBool() ? "有效" : "未对齐",
+             tracks["flags"].toInt() & drive::SYNC_DEADLINE ? " · 等待超时" : ""));
+    timing_->setToolTip(QString("点云时间 %1 µs · 雷达与相机相对点云的采集时差 · 上次 BEV 绘制 %2 ms")
+                        .arg(ref).arg(scene_->lastPaintNs()/1e6,0,'f',2));
+    vision_->setText(vision.empty() ? "等待相机" :
+        QString("#%1 · %2").arg(displayValue(vision,"seq"),
+            vision["model"].isString() ? QString("NanoDet · %1 框").arg(displayValue(vision,"count")) : "灰度预览"));
+    cloud_->setText(cloud.empty() ? "等待点云" :
+        QString("有效 %1 / %2\n抽样 %3 · 非地面 %4 · 聚类 %5")
+            .arg(displayValue(cloud,"valid_points"),displayValue(cloud,"b")).arg(cloud["points"].toArray().size())
+            .arg(displayValue(cloud,"count")).arg(cloud["obstacles"].toArray().size()));
+    radar_->setText(radar.empty() ? "等待雷达" : !radar["calibrated"].toBool() ? "缺少外参" :
+        QString("#%1 · %2 峰 · %3").arg(displayValue(radar,"seq"),displayValue(radar,"count"),
+             scene_->radarAligned() ? "已配准" : "单独显示"));
+    pose_->setText(pose.empty() ? "等待状态" :
+        QString("%1 km/h · 航向 %2°\nX %3 · Y %4 m\n累计 %5 m").arg(pose["speed"].toDouble()*3.6,0,'f',1)
+        .arg(pose["yaw"].toDouble()*180/3.141592653589793,0,'f',1)
+        .arg(displayValue(pose,"x",1),displayValue(pose,"y",1),displayValue(pose,"distance_m",1)));
+    const auto code=decision["count"].toInt();
+    decision_->setText(!same || ref!=utc(decision) || decision["seq"]!=tracks["seq"] ? "等待同帧结果" :
+        !code ? "位姿缺失，未评估" : code==2 ? QString("近距提示 · #%1").arg(displayValue(decision,"track_id")) :
+        "未触发近距提示");
+    const auto thumb=vision["thumbnail"].toObject();
+    const auto w=thumb["w"].toInt(),h=thumb["h"].toInt();
+    const auto gray=QByteArray::fromHex(thumb["gray_hex"].toString().toLatin1());
+    if (w>0 && w<=320 && h>0 && h<=240 && gray.size()==w*h)
     {
-        if (!fused || (utc(cloud) && utc(cloud)==ref)) samples(cloud["points"].toArray(),frame.lidar);
-        if (!fused || (utc(radar) && utc(radar)==ref)) samples(radar["points"].toArray(),frame.radar);
-        for (const auto value : (fused ? objects : cloud["obstacles"].toArray()))
+        QImage image(reinterpret_cast<const uchar*>(gray.constData()),w,h,w,QImage::Format_Grayscale8);
+        auto bitmap=QPixmap::fromImage(image).scaled(210,132,Qt::KeepAspectRatio,Qt::SmoothTransformation);
+        QPainter painter(&bitmap);
+        painter.setPen(QPen(QColor("#4ffbd9"),1.3));
+        const auto sx=bitmap.width()/std::max(1.,vision["image_w"].toDouble());
+        const auto sy=bitmap.height()/std::max(1.,vision["image_h"].toDouble());
+        for (const auto value:vision["detections"].toArray())
         {
             const auto box=value.toObject();
-            const auto x=box["x"].toDouble(),y=box["y"].toDouble(),height=box["h"].toDouble();
-            const auto id=box["id"].toInt();
-            if (x<-7 || x>74 || std::abs(y)>25 || height<=0) continue;
-            const auto category=box["class"].toString();
-            auto shape=SrShape::Obstacle;
-            if (category=="car") shape=SrShape::Car;
-            else if (category=="truck" || category=="bus") shape=SrShape::Truck;
-            else if (category=="person") shape=SrShape::Pedestrian;
-            else if (category=="bicycle" || category=="motorcycle") shape=SrShape::Cycle;
-            const bool warning=id>0 && id==warnId;
-            if (warning) frame.nearest=x;
-            const auto tag=id>0 && (warning || (shape!=SrShape::Obstacle && x<50)) ? QString("#%1").arg(id) : QString{};
-            frame.objects.push_back({id>0 ? QString::number(id) : QString{},QVector3D(x,y,box["z"].toDouble()-(fused ? height/2 : 0)),
-                float(std::max(0.12,box["l"].toDouble())),float(std::max(0.12,box["w"].toDouble())),float(height),
-                float(box["yaw"].toDouble()),shape,warning,tag});
-            ++frame.clusters;
+            painter.drawRect(QRectF(QPointF(box["left"].toDouble()*sx,box["top"].toDouble()*sy),
+                                    QPointF(box["right"].toDouble()*sx,box["bottom"].toDouble()*sy)));
         }
+        painter.end();
+        thumbnail_->setPixmap(bitmap);
     }
-    else
-    {
-        for (const auto entry : labels)
-        {
-            const auto box=entry.toObject();
-            const auto category=box["class"].toString();
-            if (category=="vehicle.ego_trailer") continue;
-            auto shape=SrShape::Car;
-            if (category.contains("pedestrian")) shape=SrShape::Pedestrian;
-            else if (category.contains("cycle")) shape=SrShape::Cycle;
-            else if (category.contains("truck") || category.contains("bus") || category.contains("trailer")) shape=SrShape::Truck;
-            const auto h=box["h"].toDouble(),l=box["l"].toDouble(),w=box["w"].toDouble();
-            if (h<=0 || l<=0 || w<=0 || !box["z"].isDouble()) continue;
-            const auto ground=worldToView(box["x"].toDouble(),box["y"].toDouble(),box["z"].toDouble()-h/2);
-            if (ground.x()<-7 || ground.x()>74 || std::abs(ground.y())>25) continue;
-            frame.objects.push_back({box["id"].toString(),ground,float(l),float(w),float(h),
-                                     float(box["yaw"].toDouble()-reference.yaw),shape,false,{}});
-            ++frame.references;
-        }
-    }
-    scene_->showFrame(std::move(frame));
+    else thumbnail_->setText("等待视觉结果");
 }
 
 namespace
@@ -1269,6 +957,8 @@ void setupChunkTimeline(QDialog* window, const ChunkTrace& sample)
     auto* layout = new QVBoxLayout(window);
     auto* title = new QLabel(QString("%1 #%2    ·    %3 B    ·    共享段 %4    ·    偏移 0x%5")
         .arg(topicName(pub.stream)).arg(pub.sequence).arg(pub.bytes).arg(pub.segment).arg(pub.offset, 0, 16));
+    if (!pub.crc.isEmpty())
+        title->setText(title->text()+QString("    ·    CRC32 %1").arg(pub.crc.toUInt(),8,16,QChar('0')));
     title->setTextFormat(Qt::PlainText);
     title->setTextInteractionFlags(Qt::TextSelectableByMouse);
     title->setProperty("value", true);
@@ -1278,7 +968,7 @@ void setupChunkTimeline(QDialog* window, const ChunkTrace& sample)
     QList<Entry> timeline;
     if (sample.loanNs) timeline.append({sample.loanNs, "loan", pub.node, pub.pid, "借到共享块"});
     timeline.append({pub.ns, "publish", pub.node, pub.pid, "准备交付"});
-    if (sample.doneNs) timeline.append({sample.doneNs, "publish_done", pub.node, pub.pid, "发布调用已返回"});
+    if (sample.doneNs) timeline.append({sample.doneNs, "publish_done", pub.node, pub.pid, "本帧发布返回，非进程退出"});
     for (const auto& reader : sample.readers)
     {
         const auto& take = reader.take;

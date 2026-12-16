@@ -176,75 +176,141 @@ def trace_rows(path):
 
 def stats(run):
     paths = sorted(run.glob("trace-*.tsv"))
-    published, ingress = {}, {}
+    published, ingress, read_times, publish_times = {}, {}, {}, {}
     mismatch = set()
+    completed = 0
+    counts = dict.fromkeys(("loan_failed","overflow_observed","recovered"),0)
+
+    def identity(row):
+        return row["segment"], row["offset"], row["bytes"], row.get("crc32",""), row["utc_us"]
+
     for path in paths:
+        loans, pending = {}, {}
         for row in trace_rows(path):
-            if row["event"] != "publish":
-                continue
-            sent = published.setdefault(row["stream"], {})
-            if row["seq"] in sent or row["segment"] == "0":
-                mismatch.add((row["stream"], row["seq"]))
-            sent[row["seq"]] = (row["segment"], row["offset"], row["bytes"], int(row["ns"]))
-            if path.name == "trace-pub-lidar.tsv" and row["stream"] == "lidar":
-                ingress[row["seq"]] = int(row["value"])
+            event = row["event"]
+            if event in counts:
+                counts[event] += 1
+            stream, seq = row["stream"], row["seq"]
+            key = (stream, seq)
+            if event == "loan":
+                loans[key] = (row["pid"], identity(row)[:3], int(row["ns"]))
+            elif event == "read_ns":
+                read_times.setdefault(stream, []).append(int(row["value"]))
+            elif event == "publish_done":
+                duration = int(row["value"])
+                # A looped input's publish_done carries its original dataset UTC for preview.
+                expected = pending.pop(key, None)
+                if expected != (row["pid"], identity(row)[:4], int(row["ns"])-duration) or duration < 0:
+                    mismatch.add(key)
+                else:
+                    completed += 1
+                    publish_times.setdefault(stream, []).append(duration)
+            elif event == "publish":
+                sent = published.setdefault(stream, {})
+                loan = loans.pop(key, None)
+                address, stamp = identity(row), int(row["ns"])
+                if (seq in sent or not loan or loan[:2] != (row["pid"], address[:3])
+                        or loan[2] > stamp or not address[3] or not int(row["segment"])):
+                    mismatch.add(key)
+                pending[key] = (row["pid"], address[:4], stamp)
+                sent[seq] = (address, stamp, row["pid"])
+                if stream == "lidar":
+                    ingress[seq] = stamp
+        mismatch.update(pending)
+        if path.stem != "trace-reserve":  # pool exhaustion intentionally holds unpublished loans
+            mismatch.update(loans)
 
     role_metrics = {("vision","result"): "detections", ("fusion","result"): "track_observations",
                     ("fusion","camera_associated"): "camera_associations",
                     ("fusion","radar_associated"): "radar_associations", ("fusion","confirmed"): "confirmed_observations"}
-    pipeline_steps = {("planning","publish"): "lidar_to_decision", ("scene","take"): "lidar_to_sr_input"}
+    pipeline_steps = {("planning","publish"): "lidar_to_decision", ("scene","take"): "lidar_to_scene_input"}
     perception = dict.fromkeys(role_metrics.values(),0)
-    perception["sync_deadline_frames"] = 0
+    sync_flags = {1:"pose_frames", 2:"camera_frames", 4:"radar_frames", 16:"sync_deadline_frames"}
+    perception.update(dict.fromkeys(sync_flags.values(),0))
     durations = {name:[] for name in pipeline_steps.values()}
     inference, streams = [], {}
     holders = {}
-    counts = dict.fromkeys(("loan_failed","overflow_observed","recovered"),0)
+    takes = releases = unmatched = 0
     for path in paths:
         process = path.stem[6:]
-        received = {}
+        received, held, work = {}, {}, {}
         for row in trace_rows(path):
             event, stream, seq = row["event"],row["stream"],row["seq"]
-            if event in counts:
-                counts[event] += 1
-            if event=="take":
-                received.setdefault(stream,{})[seq] = (int(row["value"]),int(row["bytes"]),int(row["ns"]))
+            key = (stream, seq)
+            if event == "connected":
+                received.setdefault(stream,{})
+            if event == "take":
+                takes += 1
+                readings = received.setdefault(stream,{})
                 origin = published.get(stream,{}).get(seq)
-                if origin:
-                    key = (stream, seq)
-                    if origin[:3] != (row["segment"], row["offset"], row["bytes"]) or int(row["ns"]) < origin[3]:
-                        mismatch.add(key)
-                    else:
-                        holders.setdefault(key, set()).add(row["pid"])
+                now = int(row["ns"])
+                latency = int(row["value"])
+                if (not origin or seq in readings or origin[0] != identity(row) or row["pid"] == origin[2]
+                        or now-origin[1] != latency):
+                    mismatch.add(key)
+                readings[seq] = (latency,int(row["bytes"]),now)
+                held[key] = (row["pid"], identity(row), now)
+            elif event == "release":
+                take = held.pop(key,None)
+                if not take or take[:2] != (row["pid"],identity(row)) or int(row["ns"]) < take[2]:
+                    mismatch.add(key)
+                else:
+                    releases += 1
+                    work.setdefault(stream,[]).append(int(row["value"]))
+                    # Count a fan-out only after two distinct readers released the same payload.
+                    first = holders.setdefault(key, row["pid"])
+                    if first != row["pid"]:
+                        holders[key] = None
             metric = role_metrics.get((process,event))
             if metric:
                 perception[metric] += int(row["value"])
-                if process=="fusion" and event=="result" and int(float(row["extra"])) & 16:
-                    perception["sync_deadline_frames"] += 1
+                if process=="fusion" and event=="result":
+                    flags = int(float(row["extra"]))
+                    for mask, name in sync_flags.items():
+                        if flags & mask:
+                            perception[name] += 1
             if event=="inference_ns":
                 inference.append(int(row["value"]))
             step = pipeline_steps.get((process,event))
             if step and stream=="decision" and seq in ingress:
                 durations[step].append(int(row["ns"])-ingress[seq])
+        unmatched += len(held)
         for stream, samples in received.items():
             sent = published.get(stream,{})
-            latencies, sizes, times = zip(*samples.values())
-            period = (max(times)-min(times))/1e9
+            latencies, sizes, times = zip(*samples.values()) if samples else ((),(),())
+            period = (max(times)-min(times))/1e9 if times else 0
             total = sum(sizes)
-            streams[f"{process}/{stream}"] = {"received": len(samples), "sent": len(sent),
-                "missing_sequences": len(sent.keys()-samples.keys()), "bytes": total,
-                "MiB_s_over_receive_span": total/(1024**2*period) if period>0 else None,
-                "avg_ns": sum(latencies)/len(latencies), "p95_ns": percentile(latencies,.95),
-                "p99_ns": percentile(latencies,.99), "max_ns": max(latencies)}
+            streams[f"{process}/{stream}"] = {"received":len(samples), "sent":len(sent),
+                "missing_sequences":len(sent.keys()-samples.keys()), "bytes":total,
+                "MiB_s_over_receive_span":(total-sizes[0])/(1024**2*period) if period>0 else None,
+                "avg_ns":sum(latencies)/len(latencies) if latencies else None, "p95_ns":percentile(latencies,.95),
+                "p99_ns":percentile(latencies,.99), "max_ns":max(latencies,default=None),
+                "handler_p95_ns":percentile(work.get(stream),.95)}
     for step, delays in durations.items():
         perception[step+"_samples"] = len(delays)
         perception[step+"_p95_ns"] = percentile(delays,.95)
     perception.update(inference_frames=len(inference),inference_p50_ns=percentile(inference,.5),
                       inference_p95_ns=percentile(inference,.95))
-    fanout = sum(len(pids) >= 2 and key not in mismatch for key, pids in holders.items())
-    return {"streams": streams, "same_chunk_fanout_samples": fanout,
-            "perception": perception, "published": {stream: len(items) for stream,items in published.items()},
-            "loan_failures": counts["loan_failed"], "overflow_observations": counts["overflow_observed"],
-            "pool_recoveries": counts["recovered"]}
+    fanout = {stream:0 for stream in published}
+    for key, pid in holders.items():
+        if pid is None and key not in mismatch:
+            fanout[key[0]] += 1
+    # Each sample is the sum of the inspected C++ processes and RouDi.
+    # Skip incomplete snapshots, e.g. the first CPU observation per PID.
+    usage = [line.split("\t") for line in read(run/"resources.tsv").splitlines()[1:]]
+    cpu = [float(row[2]) for row in usage if len(row)==4]
+    pss = [int(row[3]) for row in usage if len(row)==4]
+    return {"streams":streams, "same_chunk_fanout_samples":sum(fanout.values()),
+            "resources":{"samples":len(cpu), "cpu_pct_p50":percentile(cpu,.50),
+                         "cpu_pct_p95":percentile(cpu,.95), "peak_sampled_pss_kib":max(pss,default=None)},
+            "chunk_audit":{"fanout_by_stream":fanout, "completed_publishes":completed, "takes":takes, "releases":releases,
+                           "unreleased_takes":unmatched, "mismatches":len(mismatch),
+                           "first_mismatches":sorted(mismatch)[:5]},
+            "read_p95_ns":{s:percentile(v,.95) for s,v in read_times.items()},
+            "publish_call_p95_ns":{s:percentile(v,.95) for s,v in publish_times.items()},
+            "perception":perception, "published":{stream:len(items) for stream,items in published.items()},
+            "loan_failures":counts["loan_failed"], "overflow_observations":counts["overflow_observed"],
+            "pool_recoveries":counts["recovered"]}
 
 
 def supervise(args, out):
@@ -303,6 +369,15 @@ def supervise(args, out):
                 if content and content != archived.get(filename):
                     archived[filename] = content
                     atomic(out / ("active-" + filename), content)
+                    if filename == "processes.tsv":
+                        rows = list(csv.DictReader(content.splitlines(), delimiter="\t"))
+                        if rows and all(float(r["cpu_one_core_pct"]) >= 0 and int(r["pss_kib"]) >= 0 for r in rows):
+                            cpu = sum(float(r["cpu_one_core_pct"]) for r in rows)
+                            pss = sum(int(r["pss_kib"]) for r in rows)
+                            with (out/"resources.tsv").open("a") as log:
+                                if not log.tell():
+                                    log.write("monotonic_ns\tprocesses\tcpu_pct\tpss_kib\n")
+                                log.write(f"{time.monotonic_ns()}\t{len(rows)}\t{cpu:.4f}\t{pss}\n")
         pools = out / "pools.tsv"
         if pools.exists():
             content = read(pools)
@@ -353,6 +428,7 @@ def supervise(args, out):
             sample = trace[-1].split("\t")
             recovery["crashed_while_holding"] = {"sequence": int(sample[5]), "segment": int(sample[8]), "offset": int(sample[9])}
             remove_dynamic(crash=True)
+            recovery["exited_ns"] = time.monotonic_ns()
             recovery_phase = 2
             print("Recovery: subscriber killed while holding a Chunk", flush=True)
         elif recovery_phase == 2:
@@ -401,7 +477,7 @@ def supervise(args, out):
             wait_for(lambda: ready(["fast", "slow", *senders]),
                      12, "stress topology did not connect")
         else:
-            consumers = ("vision", "cloud", "radar", "fusion", "planning", "monitor", "scene")
+            consumers = ("vision", "cloud", "radar", "vehicle", "fusion", "planning", "monitor", "scene")
             if not args.no_record: consumers += ("record",)
             outputs = {"record": "capture.drive", "scene": "scene.json"}
             source = ("--capture", args.capture) if args.capture else ("--manifest", args.manifest)
@@ -480,9 +556,7 @@ def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--bin", type=Path, default=ROOT / "build")
     p.add_argument("--roudi")
-    default_manifest = ROOT / "data/truckscenes/city-mixed/manifest.tsv"
-    if not default_manifest.is_file():
-        default_manifest = ROOT / "data/truckscenes/manifest.tsv"
+    default_manifest = ROOT / "data/boreas/boreas-2024-12-04-14-44/manifest.tsv"
     inputs = p.add_mutually_exclusive_group()
     inputs.add_argument("--manifest", type=Path)
     inputs.add_argument("--capture", type=Path, help="direct replay of a DRVLOG01/02 capture.drive")
@@ -506,7 +580,7 @@ def main():
     p.add_argument("--queue", type=int, default=8)
     p.add_argument("--record-state-queue", type=int, default=64,
                    help="replay recorder's separate vehicle-state FIFO (1–64)")
-    p.add_argument("--qos", choices=("drop", "block"), default="drop")
+    p.add_argument("--qos", choices=("drop", "block"), help="default: block for replay, drop for stress")
     p.add_argument("--delay-ms", type=int, default=40)
     p.add_argument("--bytes", type=int, default=1024 * 1024)
     p.add_argument("--hz", type=int, default=70)
@@ -514,9 +588,25 @@ def main():
     p.add_argument("--producers", type=int, choices=range(1, 5), default=1)
     a = p.parse_args()
     a.roudi = a.roudi or roudi_for(a.bin)
+    if a.qos is None:
+        a.qos = "block" if a.scenario=="replay" else "drop"
     if a.history:
-        if not a.redis: p.error("--history requires --redis")
-        print(json.dumps(redis_store(a.redis)))
+        if a.redis:
+            print(json.dumps(redis_store(a.redis)))
+            return
+        directory = Path(os.environ.get("DRIVE_ROOT", ROOT)) / "runs"
+        history = []
+        for path in sorted(directory.glob("*/result.json"), reverse=True):
+            try:
+                row = json.loads(path.read_text())
+            except (OSError, ValueError):
+                continue
+            if isinstance(row, dict) and "scenario" in row:
+                history.append({"directory":str(path.parent), "id":path.parent.name,
+                                "scenario":row["scenario"], "status":row.get("status")})
+            if len(history)==50:
+                break
+        print(json.dumps(history))
         return
     if not (1 <= a.record_state_queue <= 64 and 1 <= a.vision_threads <= 8 and 0.05 <= a.confidence <= 0.95
             and 0.1 <= a.speed <= 4 and 0 <= a.duration <= 86400 and 0<=a.start<=86400 and 1 <= a.hz <= 10000):
@@ -547,15 +637,20 @@ def main():
         except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
             result.update(status="failed" if RUN else "stopped", detail=str(exc))
     result.update(stats(out))
+    if result["status"]=="passed" and result["chunk_audit"]["mismatches"]:
+        result.update(status="failed", detail="Chunk identity, CRC or event order mismatch")
     if result["status"] == "passed" and a.scenario == "replay":
         raw = {"camera", "lidar", "radar", "state"}
-        missing = not a.no_record and any(result["streams"].get("record/" + stream, {}).get("missing_sequences", 1) for stream in raw)
+        gaps = {key:info["missing_sequences"] for key,info in result["streams"].items()
+                if not key.startswith("dynamic-") and info["missing_sequences"]}
+        result["delivery_gaps"] = gaps
+        missing = bool(gaps) or not raw.issubset(result["published"])
         scene = json.loads(read(out / "scene.json") or "{}").get("streams", {})
         actual = result["published"]
         chain = (("vision","camera"),("cloud","lidar"),("radar_summary","radar"),("pose","state"),
                  ("tracks","lidar"),("decision","lidar"))
         missed_stage = [label for label,source in chain if actual.get(label,0) != actual.get(source,0)]
-        if missing or missed_stage or result["loan_failures"] or not {label for label,_ in chain} <= set(scene):
+        if missing or missed_stage or result["chunk_audit"]["unreleased_takes"] or result["loan_failures"] or not {label for label,_ in chain} <= set(scene):
             result["status"] = "degraded"
             result["missed_stage"] = missed_stage
     if a.scenario == "pool" and result["status"] == "passed":
@@ -572,10 +667,19 @@ def main():
         if witness not in held:
             result.update(status="failed",detail="the recovered Chunk was not in the exhausted pool")
     if a.scenario == "recovery" and (out / "recovery.json").exists():
-        result["recovery"] = json.loads(read(out / "recovery.json"))
+        result["recovery"] = recovery = json.loads(read(out / "recovery.json"))
+        # A missing release from the killed PID is expected. Look for the
+        # exact payload address on a later loan, not just a new subscription.
+        held = recovery.get("crashed_while_holding")
+        if held and "exited_ns" in recovery:
+            with (out/"trace-stress-1.tsv").open() as log:
+                recovery["reused_by_sequence"] = next((int(row["seq"]) for row in csv.DictReader(log,delimiter="\t")
+                    if row["event"]=="loan" and int(row["ns"])>recovery["exited_ns"] and
+                    int(row["segment"])==held["segment"] and int(row["offset"])==held["offset"]), None)
         fast = result["streams"].get("fast/stress", {})
         slow = result["streams"].get("slow/stress", {})
         result["recovery"]["slow_consumer_isolated"] = (fast.get("missing_sequences") == 0 and slow.get("missing_sequences", 0) > 0)
+        atomic(out / "recovery.json", json.dumps(recovery, indent=2) + "\n")
         if result["status"] == "passed" and not result["recovery"]["slow_consumer_isolated"]:
             result.update(status="failed", detail="fast consumer lost data or the slow queue did not overflow")
     atomic(out / "result.json", json.dumps(result, indent=2) + "\n")

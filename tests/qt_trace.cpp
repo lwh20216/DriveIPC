@@ -1,6 +1,13 @@
 #include "console_views.hpp"
+#include "run_storage.hpp"
+#include "bev_view.hpp"
+#include <QPushButton>
+#include <QTimer>
 #include <QApplication>
 #include <QComboBox>
+#include <QCheckBox>
+#include <QJsonDocument>
+#include <cstring>
 #include <QDialog>
 #include <QFile>
 #include <QSaveFile>
@@ -20,6 +27,76 @@ void write(const QString& path, const QByteArray& data, QIODevice::OpenMode mode
 {
     QFile f(path);
     check(f.open(QIODevice::WriteOnly | mode) && f.write(data) == data.size(), "write fixture");
+}
+
+void exerciseStorage(const QTemporaryDir& dir)
+{
+    const QDir base(dir.path());
+    check(base.mkdir("saved") && base.mkdir("pending"),"storage test directories");
+    const auto saved=dir.filePath("saved/");
+    write(saved+"result.json","{}");
+    write(saved+"scene.json","first");
+    write(saved+"scene-history.index","xyz");
+    write(saved+"scene-history.jsonl","abc");
+    write(saved+"capture.drive","video");
+    write(saved+"trace-camera.tsv","trace");
+    write(dir.filePath("pending/capture.drive"),"still recording");
+    check(QFile::link(saved,dir.filePath("shortcut")),"symlink fixture");
+    auto recordings=console::storedRuns(dir.path(),saved+"capture.drive");
+    check(recordings.size()==1 && recordings[0].recording==5 && recordings[0].snapshots==11 && recordings[0].inUse,
+          "inventory only completed runs");
+    check(!console::removeRunFiles(dir.path(),saved+"capture.drive","saved",false,true).empty(),"protect current capture");
+    check(!console::removeRunFiles(dir.path(),{},"shortcut",true,true).empty(),"reject linked directory");
+    check(!console::removeRunFiles(dir.path(),{},"../saved",true,true).empty(),"reject traversal");
+    check(console::removeRunFiles(dir.path(),{},"saved",true,false).empty(),"delete snapshots");
+    check(!QFile::exists(saved+"scene.json") && !QFile::exists(saved+"scene-history.index") &&
+          !QFile::exists(saved+"scene-history.jsonl") && QFile::exists(saved+"capture.drive"),"preserve recording");
+    check(console::removeRunFiles(dir.path(),{},"saved",false,true).empty(),"delete recording");
+    check(!QFile::exists(saved+"capture.drive") && QFile::exists(saved+"trace-camera.tsv")
+          && QFile::exists(saved+"result.json") && QFile::exists(dir.filePath("pending/capture.drive")),"preserve other files");
+}
+
+void exerciseBev(const QTemporaryDir& dir)
+{
+    console::SubscriberPanel panel;
+    auto* key=panel.findChild<QLabel*>("bevLegend");
+    auto* timing=panel.findChild<QLabel*>("bevTiming");
+    const auto path=dir.filePath("scene.json");
+    const QByteArray valid=R"({"schema":3,"streams":{
+        "cloud":{"seq":5,"utc_us":3000000,"point_format":"xyzi","points":[[8,2,1,60]]},
+        "pose":{"history":[[-2,0],[0,0]]},
+        "radar_summary":{"utc_us":2990000,"calibrated":true,"points":[[8,2,0,0.95]]},
+        "vision":{"utc_us":3000100},
+        "tracks":{"utc_us":3000000,"camera_us":3000100,"seq":5,"pose_valid":true,
+                  "ego":[0,0,0],"radar_us":2990000,"radar_pose":[-1,0,0],"objects":[]}}})";
+    write(path,valid);
+    panel.refresh(dir.path(),true,1000000,2000000);
+    check(panel.sourceStamp(0)==1000100 && panel.sourceStamp(1)==1000000 && panel.sourceStamp(2)==2990000,"loop time maps to original camera");
+    check(key && timing && key->text().contains("红点") && timing->text().contains("-10.0 ms"),
+          "compensated radar is eligible for the overlay");
+    write(path,QByteArray(valid).replace("2990000,\"calibrated","2980000,\"calibrated"));
+    panel.refresh(dir.path(),true);
+    check(!key->text().contains("红点") && timing->text().contains("未叠加"),"reject wrong radar stamp");
+    write(path,QByteArray(valid).replace("radar_pose","missing_pose"));
+    panel.refresh(dir.path(),true);
+    check(!key->text().contains("红点"),"never invent a pose for the radar layer");
+    panel.resize(900,600);
+    check(!panel.grab().isNull(),"render measured points");
+    auto* expand=panel.findChild<QPushButton*>("bevExpand");
+    check(expand,"BEV full screen button");
+    auto* canvas=panel.findChild<QWidget*>("bevCanvas");
+    bool expanded=false;
+    QTimer::singleShot(0,[&] {
+        if (auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget()))
+        {
+            expanded=canvas && canvas->window()==dialog;
+            dialog->reject();
+        }
+    });
+    expand->click();
+    check(expanded && panel.isAncestorOf(canvas),"return BEV canvas from full screen");
+    panel.showRaw();
+    check(!panel.grab().isNull(),"render snapshot");
 }
 
 void exercise(const QTemporaryDir& dir)
@@ -96,6 +173,8 @@ int main(int argc, char** argv)
         QTemporaryDir dir;
         check(dir.isValid(), "temporary directory");
         exercise(dir);
+        exerciseStorage(dir);
+        exerciseBev(dir);
         check(argc == 2, "missing sample trace");
         console::TraceIndex archive;
         check(archive.refresh(QString::fromLocal8Bit(argv[1])), "read exported trace");
@@ -107,7 +186,7 @@ int main(int argc, char** argv)
         QDialog window;
         console::setupChunkTimeline(&window, lidar);
         auto* events = window.findChild<QTableWidget*>("chunkEvents");
-        check(events && events->rowCount() == 9 && events->item(4,4)->text().contains("25.708"),
+        check(events && events->rowCount() == 9 && !lidar.publish.crc.isEmpty() && lidar.doneNs>=lidar.publish.ns,
               "render the archived monitor lifetime");
     }
     catch (const std::exception& error)

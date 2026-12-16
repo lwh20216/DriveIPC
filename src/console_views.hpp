@@ -9,6 +9,7 @@
 #include <QLabel>
 #include <QList>
 #include <QWidget>
+#include <array>
 #include <vector>
 
 class QDialog;
@@ -32,43 +33,37 @@ QString portName(const QString& runtime);
 QString topicName(const QString& stream);
 void setupChunkTimeline(QDialog* window, const ChunkTrace& sample);
 QString byteSize(double bytes);
-QImage radarImage(const QByteArray& packet);
 
 class RawTelemetry;
-class RoadView;
 class RouteView;
-class SrView;
+class BevView;
 
 class SubscriberPanel final : public QWidget
 {
   public:
     explicit SubscriberPanel(QWidget* parent = nullptr);
-    void loadDataset(const QString& manifest, const drive::Dataset* data, const std::vector<drive::Event>& states);
-    void refresh(const QString& directory, bool active);
+    void refresh(const QString& directory, bool active, quint64 start=0, quint64 period=0);
+    quint64 sourceStamp(size_t stream) const { return sourceStamps_.at(stream); }
     void seekArchive(double position);
     void seekTime(quint64 utc);
-    void selectLayer(const QString& layer);
     void showRaw();
 
   private:
+    quint64 sourceTime(quint64 stamp) const;
+    quint64 start_=0, period_=0;
+    std::array<quint64,4> sourceStamps_{};
     void display(const QByteArray& row);
     void selectHistory(int index);
     void indexHistory();
-    bool measuredPose(quint64 time,drive::Vehicle& pose) const;
-    QJsonArray referenceObjects(quint64 time,quint64& gap) const;
     QString current_;
     QByteArray latest_;
-    QJsonArray annotations_;
-    struct TimedPose { quint64 time; drive::Vehicle data; };
-    std::vector<TimedPose> states_;
     struct Snapshot { quint64 time; qint64 offset; };
     QList<Snapshot> snapshots_;
     int shownSnapshot_=-1;
     bool historyLoaded_ = false;
     bool active_ = false;
     QTabWidget* tabs_;
-    RoadView* road_;
-    SrView* scene_;
+    BevView *scene_, *radarView_;
     QLabel* clock_;
     QLabel* legend_;
     QLabel* timing_;
@@ -78,11 +73,9 @@ class SubscriberPanel final : public QWidget
     QLabel* pose_;
     QLabel* decision_;
     QLabel* thumbnail_;
-    QLabel* targetStatus_;
-    QLabel* planarStatus_;
+    QLabel *targetStatus_, *radarStatus_;
     QTableWidget* targets_;
-    QCheckBox* showLabels_;
-    QComboBox* layers_;
+    QCheckBox* allClusters_;
     QLabel* timeline_;
     QPlainTextEdit* raw_;
 };

@@ -27,7 +27,7 @@ void geometry(std::ostream& out, const std::vector<unsigned char>& body, size_t 
 {
     if (start > end || end > body.size() || (end-start) % sizeof(SpatialPoint))
         throw std::runtime_error("invalid geometry result length");
-    out << ",\"points\":[";
+    out << std::setprecision(5) << ",\"points\":[";
     for (size_t i = start; i < end; i += sizeof(SpatialPoint))
     {
         if (i > start) out << ',';
@@ -38,7 +38,7 @@ void geometry(std::ostream& out, const std::vector<unsigned char>& body, size_t 
         number(out,item.z); out << ',';
         number(out,item.value); out << ']';
     }
-    out << ']';
+    out << ']' << std::setprecision(12);
 }
 
 void box(std::ostream& out, const Box3d& b)
@@ -57,11 +57,12 @@ void cloud(std::ostream& out, const std::vector<unsigned char>& body)
 {
     const auto meta = readValue<CloudMeta>(body.data(),body.size(),sizeof(Result));
     const auto begin = sizeof(Result)+sizeof(meta);
-    const auto end = begin+meta.cells*sizeof(SpatialPoint);
-    if (meta.cells > GRID_FORWARD*GRID_LATERAL || meta.boxes > MAX_BOXES || end+meta.boxes*sizeof(Box3d) != body.size())
+    const auto end = begin+meta.points*sizeof(SpatialPoint);
+    if (meta.points > MAX_PREVIEW_POINTS || meta.boxes > MAX_BOXES || end+meta.boxes*sizeof(Box3d) != body.size())
         throw std::runtime_error("invalid cloud result length");
     geometry(out,body,begin,end);
-    out << ",\"height_grid\":true,\"obstacles\":[";
+    out << ",\"point_format\":\"xyzi\",\"valid_points\":" << readValue<Result>(body.data(),body.size()).c
+        << ",\"obstacles\":[";
     for (size_t i = 0; i < meta.boxes; ++i)
     {
         if (i) out << ',';
@@ -107,6 +108,10 @@ void tracks(std::ostream& out, const std::vector<unsigned char>& body)
         << ",\"pose_before_us\":" << meta.poseBeforeUs << ",\"pose_after_us\":" << meta.poseAfterUs
         << ",\"speed\":";
     if (meta.flags & SYNC_POSE) number(out,meta.ego.speed); else out << "null";
+    if (meta.flags & SYNC_POSE)
+        out << ",\"ego\":[" << meta.ego.x << ',' << meta.ego.y << ',' << meta.ego.yaw << ']';
+    if (meta.flags & SYNC_RADAR_POSE)
+        out << ",\"radar_pose\":[" << meta.radarPose.x << ',' << meta.radarPose.y << ',' << meta.radarPose.yaw << ']';
     out << ",\"objects\":[";
     bool first = true;
     for (const auto& item : readTracks(body.data(),body.size(),meta))
@@ -118,10 +123,8 @@ void tracks(std::ostream& out, const std::vector<unsigned char>& body)
             << "\",\"hits\":" << item.hits << ",\"flags\":" << item.flags
             << ",\"score\":";
         if (item.flags & TRACK_CAMERA) number(out,item.score); else out << "null";
-        out << ",\"radial_mps\":";
-        if (item.flags & TRACK_DOPPLER) number(out,item.radarValue); else out << "null";
         out << ",\"radar_power\":";
-        if ((item.flags & TRACK_RADAR) && !(item.flags & TRACK_DOPPLER)) number(out,item.radarValue); else out << "null";
+        if (item.flags & TRACK_RADAR) number(out,item.radarValue); else out << "null";
         out << ",\"vx_mps\":";
         if (item.flags & TRACK_VELOCITY) number(out,item.vx); else out << "null";
         out << ",\"vy_mps\":";
@@ -140,11 +143,31 @@ SceneSink::SceneSink(std::string path) : path_(std::move(path))
 
 void SceneSink::accept(const Header& header)
 {
-    auto old = frames_.find(header.stream);
-    if (old != frames_.end() && header.utcUs < old->second.utc)
-        frames_.clear(); // Start a new cycle when the recorded timeline wraps.
     if (header.bytes > 512 * 1024)
         throw std::runtime_error("oversized scene result");
+    auto old = frames_.find(header.stream);
+    if (old != frames_.end() && header.utcUs < old->second.utc)
+    {
+        frames_.clear(); // Start a new cycle when the recorded timeline wraps.
+        history_.clear();
+        pathHistory_.clear();
+    }
+    else if (old != frames_.end() && (header.stream==Kind::Vision || header.stream==Kind::Cloud ||
+                                      header.stream==Kind::RadarResult))
+    {
+        auto& past=history_[header.stream];
+        past[old->second.utc]=std::move(old->second);
+        if (past.size()>16) past.erase(past.begin());
+    }
+    if (header.stream==Kind::Pose)
+    {
+        const auto sample=readValue<Motion>(bytes(header),header.bytes);
+        if (!sample.deltaUs || (!pathHistory_.empty() && header.utcUs-pathHistory_.back().stamp>300000))
+            pathHistory_.clear();
+        if (pathHistory_.empty() || header.utcUs-pathHistory_.back().stamp>=100000)
+            pathHistory_.push_back({header.utcUs,sample.pose.x,sample.pose.y});
+        if (pathHistory_.size()>160) pathHistory_.pop_front();
+    }
     const auto* data = bytes(header);
     frames_[header.stream] = {header.sequence, header.utcUs, header.reserved,
                               std::vector<unsigned char>(data, data + header.bytes)};
@@ -164,18 +187,45 @@ void SceneSink::flush()
     const auto temp = path_ + ".partial";
     std::ostringstream out;
     out.imbue(std::locale::classic());
-    out << std::setprecision(12) << "{\"schema\":2,\"observer_pid\":" << ::getpid() << ",\"streams\":{";
+    out << std::setprecision(12) << "{\"schema\":3,\"observer_pid\":" << ::getpid() << ",\"streams\":{";
+    // Anchor the display to one fused LiDAR frame. Every secondary sample
+    // carries its actual timestamp even when the matching history has expired.
+    const auto fused=frames_.find(Kind::Tracks);
+    std::map<Kind,uint64_t> targets;
+    if (fused!=frames_.end())
+    {
+        const auto& body=fused->second.body;
+        const auto meta=readValue<TrackMeta>(body.data(),body.size());
+        targets={{Kind::Cloud,fused->second.utc},{Kind::Vision,meta.cameraUs},{Kind::RadarResult,meta.radarUs}};
+    }
     bool first = true;
     for (const auto& item : frames_)
     {
         const auto type = item.first;
-        const auto& entry = item.second;
+        const auto target=targets.find(type);
+        const auto& past=history_[type];
+        const auto match=target!=targets.end() ? past.find(target->second) : past.end();
+        const auto& entry=match==past.end() ? item.second : match->second;
         if (!first) out << ',';
         first = false;
         out << '"' << name(type) << "\":{\"seq\":" << entry.sequence << ",\"utc_us\":" << entry.utc;
         if (type == Kind::Pose)
         {
-            const auto pose = readValue<Vehicle>(entry.body.data(),entry.body.size());
+            const auto sample=readValue<Motion>(entry.body.data(),entry.body.size());
+            const auto& pose=sample.pose;
+            out << ",\"distance_m\":" << sample.distance << ",\"delta_us\":" << sample.deltaUs
+                << ",\"yaw_rate_rad_s\":";
+            if (sample.deltaUs) number(out,sample.yawRate); else out << "null";
+            out << ",\"history\":[";
+            bool comma=false;
+            for (const auto& point:pathHistory_)
+            {
+                if (fused!=frames_.end() && point.stamp>fused->second.utc) break;
+                if (comma) out << ',';
+                out << '[' << point.x << ',' << point.y << ']';
+                comma=true;
+            }
+            out << ']';
             const char* keys[] = {"x","y","z","speed","yaw"};
             const std::array<double,5> values{pose.x,pose.y,pose.z,pose.speed,pose.yaw};
             for (size_t i = 0; i < values.size(); ++i)
@@ -197,7 +247,7 @@ void SceneSink::flush()
             number(out,result.c);
             if (type == Kind::RadarResult)
             {
-                out << ",\"radial_velocity\":" << (entry.format == RADAR_CLOUD_MAGIC ? "true" : "false");
+                out << ",\"calibrated\":" << (entry.format==RADAR_POWER_MAGIC ? "true" : "false");
                 geometry(out,entry.body,sizeof(Result),entry.body.size());
             }
             if (type == Kind::Cloud) cloud(out,entry.body);
@@ -211,7 +261,8 @@ void SceneSink::flush()
         }
         out << '}';
     }
-    out << "}}\n";
+    out << '}';
+    out << "}\n";
     const auto row = out.str();
     std::ofstream snapshot(temp);
     snapshot << row;

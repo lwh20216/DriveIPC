@@ -91,7 +91,7 @@ class VisionDetector::Impl
                 const auto* row = scores+i*80;
                 const auto best = std::max_element(row,row+80);
                 const auto label = static_cast<int>(best-row);
-                if (!std::isfinite(*best) || *best < threshold_ || (label > 3 && label != 5 && label != 7)) continue;
+                if (!std::isfinite(*best) || *best < threshold_ || (label > 3 && label != 5 && label != 7 && !roadside(label))) continue;
                 const float x = (i%side)*stride + (stride-1)*0.5f;
                 const float y = (i/side)*stride + (stride-1)*0.5f;
                 const auto* box = bins+i*32;
@@ -108,7 +108,8 @@ class VisionDetector::Impl
         {
             if (kept.size() == MAX_BOXES) break;
             if (std::none_of(kept.begin(),kept.end(),[&](const Detection& other) {
-                    return intersectionOverUnion(candidate,other) > 0.55f;
+                    return roadside(candidate.label)==roadside(other.label)
+                        && intersectionOverUnion(candidate,other) > 0.55f;
                 })) kept.push_back(candidate);
         }
         return kept;

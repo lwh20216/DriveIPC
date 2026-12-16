@@ -5,7 +5,7 @@ on:
   workflow_dispatch:
     inputs:
       real_data:
-        description: Download and verify the MAN TruckScenes urban preset (~285 MiB)
+        description: Download, replay and verify full Boreas route A (multi-GiB)
         type: boolean
         default: false
 permissions:
@@ -34,7 +34,8 @@ jobs:
       - name: Exercise transports and recovery
         run: ctest --test-dir build --output-on-failure
       - name: Verify real dataset capture
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.real_data }}
+        if: ${{ github.event_name == 'workflow_dispatch' && inputs.real_data && matrix.classic == 'upstream' }}
         run: |
-          python3 tools/truckscenes.py data/truckscenes/city-mixed --preset city-mixed
-          python3 tests/integration.py --bin build --roudi "$(cat build/roudi-path.txt)" --manifest "$PWD/data/truckscenes/city-mixed/manifest.tsv"
+          sudo apt-get install -y python3-numpy python3-pil python3-requests
+          /usr/bin/python3 tools/boreas.py --route A
+          python3 tests/integration.py --bin build --roudi "$(cat build/roudi-path.txt)" --manifest "$PWD/data/boreas/boreas-2024-12-04-14-44/manifest.tsv"

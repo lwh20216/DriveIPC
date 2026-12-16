@@ -2,14 +2,13 @@
 """Prepare a complete, timestamp-preserving Boreas sequence for DriveIPC."""
 import argparse
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, wait, FIRST_COMPLETED
 import csv
 from decimal import Decimal
 from io import BytesIO
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import threading
 import time
@@ -29,7 +28,8 @@ except ImportError:
     import numpy as np
 
 BUCKET = "https://boreas.s3.us-west-2.amazonaws.com/"
-DEFAULT = "boreas-2024-12-04-14-44"
+ROUTES = {"A": "boreas-2024-12-04-14-44", "B": "boreas-2025-02-22-11-24"}
+DEFAULT = ROUTES["A"]
 CAMERA_SIZE = (1224, 1024)
 EGO_HEIGHT_OFFSET = 1.8
 STREAMS = {"camera": ".png", "lidar": ".bin", "radar": ".png"}
@@ -39,10 +39,13 @@ LOCAL = threading.local()
 def get(key="", *, params=None, size=None):
     if not hasattr(LOCAL, "session"):
         LOCAL.session = requests.Session()
-    url = BUCKET+quote(key, safe="/-._")
-    for attempt in range(4):
+    # Reuse a healthy connection. Retry the same public object on AWS's
+    # other endpoint if the connection fails. No object is committed piecemeal.
+    endpoints = (BUCKET, "https://boreas.s3.amazonaws.com/", "https://s3.us-west-2.amazonaws.com/boreas/")
+    for attempt in range(6):
+        url = endpoints[getattr(LOCAL, "endpoint", 0)] + quote(key, safe="/-._")
         try:
-            with LOCAL.session.get(url, params=params, timeout=(15,45)) as reply:
+            with LOCAL.session.get(url, params=params, timeout=(7,25)) as reply:
                 reply.raise_for_status()
                 data = reply.content
                 expected = size if size is not None else int(reply.headers.get("Content-Length",len(data)))
@@ -50,9 +53,10 @@ def get(key="", *, params=None, size=None):
                     raise OSError(f"download size mismatch for {key}")
                 return data
         except (OSError, requests.RequestException):
-            if attempt == 3:
+            if attempt == 5:
                 raise
-            time.sleep(0.5*(attempt+1))
+            LOCAL.endpoint = (getattr(LOCAL, "endpoint", 0)+1) % len(endpoints)
+            time.sleep(.5*(attempt+1))
 
 
 def listing(sequence, stream):
@@ -152,32 +156,54 @@ def endpoints(entries):
     return min(row[0] for row in entries),max(row[0] for row in entries)
 
 
-def prepare(output, sequence, workers, offset, seconds):
-    if not re.fullmatch(r"boreas-\d{4}-\d\d-\d\d-\d\d-\d\d", sequence):
-        raise ValueError("invalid Boreas sequence identifier")
+def verify(output, sequence):
+    """Only report a complete route when every referenced payload is present."""
+    info = json.loads((output/"source.json").read_text())
+    if info["sequence"] != sequence or info.get("coverage") != "full":
+        raise ValueError("the destination holds a different source or range")
+    counts = Counter()
+    previous = {}
+    states = (output/"states.bin").stat().st_size
+    if not (output/"calibration.txt").read_text().startswith("DVCAL02 "):
+        raise ValueError("missing Boreas calibration")
+    with (output/"manifest.tsv").open() as manifest:
+        for row in manifest:
+            stamp, stream, relative, *region = row.strip().split("\t")
+            if int(stamp) <= previous.get(stream, 0):
+                raise ValueError(f"out-of-order {stream} sample")
+            previous[stream] = int(stamp)
+            if stream == "state":
+                if relative != "states.bin" or region != [str(counts["state"]*40),"40"]:
+                    raise ValueError("invalid packed state offset")
+            else:
+                suffix = ".jpg" if stream == "camera" else STREAMS[stream]
+                if relative != f"{stream}/{stamp}{suffix}" or region:
+                    raise ValueError("unexpected sensor path")
+                size = (output/relative).stat().st_size
+                if not size or (stream == "lidar" and size%24):
+                    raise ValueError(f"invalid sensor payload: {relative}")
+            counts[stream] += 1
+    if dict(counts) != info["counts"] or set(counts) != {*STREAMS, "state"} or counts["state"]*40 != states:
+        raise ValueError("incomplete sensor or state coverage")
+    print(f"Ready {sequence} · {info['duration_s']:.2f} s · {dict(counts)}", flush=True)
+
+
+def prepare(output, sequence, workers):
     output.mkdir(parents=True, exist_ok=True)
     if (output/"manifest.tsv").is_file():
-        info=json.loads((output/"source.json").read_text())
-        if (info["sequence"],info["source_offset_s"],info["source_limit_s"]) != (sequence,offset,seconds):
-            raise ValueError("the destination already holds a different source or range")
-        print(f"Ready {sequence} · {info['duration_s']:.2f} s",flush=True)
+        verify(output, sequence)
         return
     job=output/".download.json"
-    options=json.dumps([sequence,offset,seconds,1])
-    if job.is_file() and job.read_text()!=options:
-        raise ValueError("choose a different output directory for a different source or range")
-    put(job,options.encode())
+    options=[sequence,0,0,1]
+    if job.is_file() and json.loads(job.read_text())!=options:
+        raise ValueError("choose a different output directory for a different source")
+    put(job,json.dumps(options).encode())
     for sub in (*STREAMS,"official"):
         (output/sub).mkdir(exist_ok=True)
 
     with ThreadPoolExecutor(max_workers=3) as pool:
         sensors=[event for frames in pool.map(lambda stream: listing(sequence,stream), STREAMS) for event in frames]
-    origin, final=endpoints(sensors)
-    start=origin+round(offset*1e6)
-    end=min(final,start+round(seconds*1e6)) if seconds else final
-    sensors=sorted(event for event in sensors if start<=event[0]<=end)
-    if not sensors or set(event[1] for event in sensors)!=set(STREAMS):
-        raise ValueError("selected range does not contain all three physical sensor streams")
+    sensors.sort()
     start,end=endpoints(sensors)
     print(f"Boreas {sequence} · {(end-start)/1e6:.2f} s · {len(sensors)} original objects · "
           f"{sum(row[3] for row in sensors)/2**30:.2f} GiB network before conversion",flush=True)
@@ -190,11 +216,16 @@ def prepare(output, sequence, workers, offset, seconds):
     def fetch(event):
         stamp,stream,key,size=event
         dest=output/stream/(f"{stamp}.jpg" if stream=="camera" else Path(key).name)
-        if dest.is_file() and dest.stat().st_size>0:
-            return (stamp,stream,str(dest.relative_to(output))),dest.stat().st_size
+        if dest.is_file():
+            stored=dest.stat().st_size
+            if (stream=="radar" and stored==size) or (stream=="camera" and stored>0) or (stream=="lidar" and stored>0 and not stored%24):
+                return (stamp,stream,str(dest.relative_to(output))),stored
         if shutil.disk_usage(output).free < 2*2**30:
             raise OSError("Boreas download requires at least 2 GiB remaining disk space")
-        data=get(key,size=size)
+        try:
+            data=get(key,size=size)
+        except (requests.RequestException, OSError) as error:
+            raise requests.RequestException(f"{key}: {error}") from error
         if stream=="camera":
             with Image.open(BytesIO(data)) as image:
                 if image.size!=(2448,2048):
@@ -218,13 +249,32 @@ def prepare(output, sequence, workers, offset, seconds):
 
     manifest=[]
     with ThreadPoolExecutor(max_workers=workers) as pool:
-        # Limit in-flight results and disk buffering to a small multiple of the worker count.
-        for first in range(0,len(sensors),workers*4):
-            for row,size in pool.map(fetch,sensors[first:first+workers*4]):
+        # Refill slots as they finish. One slow S3 object must not idle the whole batch.
+        todo=iter(sensors)
+        pending=set()
+        failed=[]
+        while True:
+            while len(pending)<workers*2:
+                event=next(todo,None)
+                if event is None:
+                    break
+                pending.add(pool.submit(fetch,event))
+            if not pending:
+                break
+            done,pending=wait(pending,return_when=FIRST_COMPLETED)
+            for task in done:
+                try:
+                    row,size=task.result()
+                except requests.RequestException as exc:
+                    failed.append(str(exc))
+                    print(f"Remote object unavailable: {exc}",flush=True)
+                    continue
                 manifest.append(row)
                 used+=size
                 if len(manifest)%50==0 or len(manifest)==len(sensors):
                     print(f"Prepared source members {len(manifest)}/{len(sensors)}",flush=True)
+        if failed:
+            raise OSError(f"{len(failed)} transfers failed. Rerun to resume. First error: {failed[0]}")
     manifest.extend(state)
     manifest.sort()
     counts=Counter(row[1] for row in manifest)
@@ -232,9 +282,9 @@ def prepare(output, sequence, workers, offset, seconds):
     for sensor in counts:
         stamps=[row[0] for row in manifest if row[1]==sensor]
         rates[sensor]=(len(stamps)-1)*1e6/(stamps[-1]-stamps[0]) if stamps[-1]>stamps[0] else 0
-    metadata={"dataset":"Boreas (UTIAS ASRL)", "sequence":sequence, "label":"完整公开序列" if not offset and not seconds else "实采连续摘录",
-              "coverage":"full" if not offset and not seconds else "excerpt",
-              "source_offset_s":offset,"source_limit_s":seconds,"duration_s":(manifest[-1][0]-manifest[0][0])/1e6,
+    metadata={"dataset":"Boreas (UTIAS ASRL)", "sequence":sequence, "label":"完整公开序列",
+              "coverage":"full",
+              "source_offset_s":0,"source_limit_s":0,"duration_s":(manifest[-1][0]-manifest[0][0])/1e6,
               "source":BUCKET+sequence, "license":"CC BY 4.0", "counts":counts,"rates_hz":rates,
               "point_frame":"ego x forward, y left, z up", "lidar_profile":"ROI x [-15,90) m, |y| < 45 m, z (-4,8) m; retain every third return in the ROI",
               "camera_profile":"1224×1024 JPEG, original exposure timestamps",
@@ -242,17 +292,23 @@ def prepare(output, sequence, workers, offset, seconds):
               "state":"native post-processed Applanix in sensor time range", "sensor_disk_bytes":used}
     put(output/"source.json",(json.dumps(metadata,ensure_ascii=False,indent=2)+"\n").encode())
     put(output/"manifest.tsv","".join("\t".join(map(str,row))+"\n" for row in manifest).encode())
-    print(f"Ready {sequence} · {metadata['duration_s']:.2f} s · {dict(counts)}",flush=True)
+    verify(output, sequence)
 
 
 if __name__=="__main__":
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
-    parser.add_argument("--sequence",default=DEFAULT)
-    parser.add_argument("--workers",type=int,default=16)
-    parser.add_argument("--offset",type=float,default=0)
-    parser.add_argument("--seconds",type=float,default=0,help="0 means full source; use a positive duration for a real excerpt")
+    parser.add_argument("output", type=Path, nargs="?")
+    source=parser.add_mutually_exclusive_group()
+    source.add_argument("--route", choices=ROUTES)
+    source.add_argument("--sequence",choices=ROUTES.values())
+    parser.add_argument("--workers",type=int,default=12)
+    parser.add_argument("--verify",action="store_true",help="verify local files without network access")
     args=parser.parse_args()
-    if not 1<=args.workers<=32 or not 0<=args.offset<=86400 or not 0<=args.seconds<=86400:
-        parser.error("invalid worker count, start or duration")
-    prepare(args.output,args.sequence,args.workers,args.offset,args.seconds)
+    if not 1<=args.workers<=32:
+        parser.error("worker count must be between 1 and 32")
+    sequence=args.sequence or ROUTES[args.route or "A"]
+    output=args.output or Path(__file__).resolve().parents[1]/"data/boreas"/sequence
+    if args.verify:
+        verify(output,sequence)
+    else:
+        prepare(output,sequence,args.workers)

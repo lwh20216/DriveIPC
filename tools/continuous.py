@@ -90,8 +90,13 @@ def experiment(args, source, directory, method, rate, readers, slow, casesize):
                 raise ValueError("reader received more packets than the publisher sent")
             item["subscriber_drops"]=summary["published"]-item["received"]
             item["end_to_end_missing"]=summary["offered"]-item["received"]
-            item["mib_s"]=item["bytes"]/(2**20*summary["total_ns"]/1e9)
             deliveries.append(item)
+        # End at the later of the paced window and last completed delivery.
+        # A WaitSet timeout or waitpid after drain is not communication time.
+        begin=summary.pop("begin_ns")
+        summary["total_ns"]=max(summary["send_window_ns"],max(row.pop("last_completed_ns") for row in deliveries)-begin)
+        for item in deliveries:
+            item["mib_s"]=item["bytes"]/(2**20*summary["total_ns"]/1e9)
         summary["readers"]=deliveries
         summary["mib_s"]=sum(reader["mib_s"] for reader in deliveries)
         summary["p99_ns"]=max(reader["p99_ns"] for reader in deliveries)
@@ -104,10 +109,10 @@ def experiment(args, source, directory, method, rate, readers, slow, casesize):
 
 def report_csv(directory, runs):
     fields = ["method","rate_label","consumers","delay_ms","repeat","offered","published","loan_failures",
-              "schedule_misses","pool_capacity","pool_peak","reader","slow","received","subscriber_drops",
+              "schedule_misses","send_window_ns","total_ns","pool_capacity","pool_peak","reader","slow","received","subscriber_drops",
               "end_to_end_missing","mib_s","p95_ns","p99_ns","max_ns","cpu_ns","sender_cpu_ns","evidence"]
     with (directory/"readers.csv").open("w", newline="") as output:
-        writer=csv.DictWriter(output,fieldnames=fields,extrasaction="ignore")
+        writer=csv.DictWriter(output,fieldnames=fields,extrasaction="ignore",lineterminator="\n")
         writer.writeheader()
         for record in runs:
             for reader in record["readers"]:

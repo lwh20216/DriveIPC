@@ -52,4 +52,4 @@ tools/count_chunk_refs.sh "$src" build-deps/prefix build-source/iceoryx-prefix
 
 请按主机允许的 CPU 列表调整逻辑核编号，并使用新的 CSV 路径。计时不包含跨进程调度、WaitSet 唤醒或文件读写。计数脚本使用 GCC 和 gcov 单独插桩，不将插桩程序的耗时纳入上表。
 
-在 MAN TruckScenes `city-mixed` 回放回归中，原版和补丁版使用同一份 2,723 条原始记录，各以 0.8 倍速和阻塞策略运行两轮。每轮六个业务主题共 3,115 条输出，序号、采集时间、长度和 CRC32 一致。[录制回归工具](../tools/regression.py)
+用 Boreas 路线 A 前 5 秒的 1,119 条输入录像，原版和补丁版各以 0.8 倍速、阻塞策略回放两轮。每轮的六个业务主题共发布 1,215 条消息。两套构建的输入摘要和各主题序号、采集时间、长度、CRC32 摘要均一致。[回归结果](../docs/results/regression.json) · [录制回归工具](../tools/regression.py)

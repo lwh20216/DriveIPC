@@ -234,7 +234,7 @@ class Children
 struct Measurements
 {
     std::vector<uint64_t> latency;
-    uint64_t totalBytes=0,lastSeq=0,maxAge=0;
+    uint64_t totalBytes=0,lastSeq=0,maxAge=0,lastCompleted=0;
     void take(const Header& h,uint64_t slowNs)
     {
         const auto reached=ns();
@@ -245,7 +245,8 @@ struct Measurements
         totalBytes+=h.bytes;
         require(fingerprint(bytes(h),h.bytes)==h.reserved,"continuous payload CRC mismatch");
         if (slowNs) waitUntil(ns()+slowNs);
-        maxAge=std::max(maxAge,ns()-h.sentNs);
+        lastCompleted=ns();
+        maxAge=std::max(maxAge,lastCompleted-h.sentNs);
     }
     void save(const std::string& path,unsigned index,uint64_t cpu,bool slow)
     {
@@ -258,7 +259,7 @@ struct Measurements
             << ",\"received\":" << latency.size() << ",\"bytes\":" << totalBytes
             << ",\"p95_ns\":" << pct(.95) << ",\"p99_ns\":" << pct(.99)
             << ",\"max_ns\":" << pct(1) << ",\"max_completed_ns\":" << maxAge
-            << ",\"cpu_ns\":" << cpu << "}\n";
+            << ",\"last_completed_ns\":" << lastCompleted << ",\"cpu_ns\":" << cpu << "}\n";
         out.close();
         require(static_cast<bool>(out),"write reader result");
     }
@@ -406,7 +407,7 @@ void test(const std::string& method,const Options& opts)
     std::cout << "{\"method\":\"" << method << "\",\"target_hz\":" << rate
               << ",\"offered\":" << offered << ",\"published\":" << published << ",\"loan_failures\":" << failures
               << ",\"schedule_misses\":" << skipped << ",\"send_window_ns\":" << end-begin
-              << ",\"total_ns\":" << ns()-begin << ",\"sender_cpu_ns\":" << senderCpu
+              << ",\"begin_ns\":" << begin << ",\"sender_cpu_ns\":" << senderCpu
               << ",\"source_frames\":" << source.frames.size() << ",\"max_payload\":" << source.maxBytes
               << ",\"shm_pool_peak\":" << (ring ? ring->peak() : 0) << "}\n";
 }

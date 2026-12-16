@@ -120,12 +120,20 @@ unsigned char* bytes(Header& head);
 const unsigned char* bytes(const Header& head);
 uint32_t fingerprint(const void* data, uint32_t length);
 
+struct ChunkStamp
+{
+    explicit ChunkStamp(const void* payload);
+    uint64_t segment, offset;
+};
+
 class Trace
 {
   public:
     Trace(const std::string& file, std::string node);
     void event(const char* event, Kind stream, uint64_t seq, uint32_t bytes, uint64_t value = 0,
                const void* payload = nullptr, double extra = 0, uint64_t utcUs = 0);
+    void message(const char* event, const Header& header, ChunkStamp stamp, uint32_t crc,
+                 uint64_t at, uint64_t value);
   private:
     std::ofstream out_;
     std::string node_;

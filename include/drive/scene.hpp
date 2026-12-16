@@ -1,13 +1,11 @@
 #pragma once
 
 #include "drive/core.hpp"
-#include <cstring>
+#include <deque>
 #include <stdexcept>
 
 namespace drive
 {
-// TruckScenes radar adapter: eight float32 fields per return, in ego coordinates.
-constexpr uint32_t RADAR_CLOUD_MAGIC = 0x31524344; // DCR1, little endian
 constexpr uint32_t RADAR_POWER_MAGIC = 0x31505244; // DRP1, derived polar intensity points
 constexpr int GRID_FORWARD = 80;
 constexpr int GRID_LATERAL = 60;
@@ -16,34 +14,20 @@ constexpr int GRID_HALF_WIDTH = GRID_LATERAL/2;
 constexpr int FRONT_START_M = 6;
 constexpr int FRONT_LIMIT_M = 60;
 constexpr float FRONT_HALF_WIDTH_M = 1.8f;
-struct RadarPoint
+constexpr uint32_t MAX_PREVIEW_POINTS = 4096;
+constexpr double NAVTECH_BIN_M = .04381;
+constexpr double NAVTECH_OFFSET_M = -.31;
+struct Motion
 {
-    float x, y, z, vx, vy, vz, rcs, radial;
+    Vehicle pose;
+    double distance; // accumulated horizontal distance in this continuous segment
+    double yawRate;
+    uint64_t deltaUs; // zero at a discontinuity
 };
 struct SpatialPoint
 {
     float x, y, z, value;
 };
-
-inline bool isRadarCloud(const void* payload, size_t size)
-{
-    uint32_t magic = 0;
-    if (size < 8)
-        return false;
-    std::memcpy(&magic, payload, sizeof(magic));
-    return magic == RADAR_CLOUD_MAGIC;
-}
-
-inline size_t radarCount(const void* payload, size_t size)
-{
-    uint32_t count = 0;
-    if (!isRadarCloud(payload, size))
-        return 0;
-    std::memcpy(&count, static_cast<const unsigned char*>(payload) + 4, sizeof(count));
-    if ((size - 8) % sizeof(RadarPoint) || count != (size - 8) / sizeof(RadarPoint))
-        throw std::runtime_error("invalid RadarCloud record size");
-    return count;
-}
 
 class SceneSink
 {
@@ -62,6 +46,10 @@ class SceneSink
     };
     std::string path_;
     std::map<Kind, Entry> frames_;
+    // Keep bounded samples so the viewer can use the exact stamps selected by fusion.
+    std::map<Kind, std::map<uint64_t, Entry>> history_;
+    struct Position { uint64_t stamp; double x,y; };
+    std::deque<Position> pathHistory_;
     uint64_t lastSnapshot_ = 0;
     bool dirty_ = false;
 };

@@ -17,7 +17,7 @@ EXPECTED = {
     "vision": ("vision", "camera"),
     "cloud": ("cloud", "lidar"),
     "radar_summary": ("radar", "radar"),
-    "pose": ("fusion", "state"),
+    "pose": ("vehicle", "state"),
     "tracks": ("fusion", "lidar"),
     "decision": ("planning", "lidar"),
 }
