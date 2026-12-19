@@ -2,6 +2,7 @@
 
 #include <csetjmp>
 #include <cstdio>
+#include <cstdlib>
 #include <jpeglib.h>
 #include <png.h>
 #include <stdexcept>
@@ -94,5 +95,59 @@ Image decodeCamera(const Header& h, bool rgb)
     if (h.bytes >= 2 && data[0] == 0xff && data[1] == 0xd8)
         return jpeg(h,rgb);
     return png(h,rgb);
+}
+namespace
+{
+struct Encoder
+{
+    jpeg_compress_struct codec{};
+    unsigned char* data = nullptr;
+    unsigned long size = 0;
+    ~Encoder() { jpeg_destroy_compress(&codec); std::free(data); }
+};
+}
+
+std::vector<unsigned char> jpegPreview(const Image& rgb, unsigned width, unsigned height)
+{
+    checkDimensions(width,height);
+    if (width>rgb.width || height>rgb.height || rgb.pixels.size()!=3ULL*rgb.width*rgb.height)
+        throw std::runtime_error("invalid preview source");
+    auto errors = std::make_unique<JpegFailure>();
+    auto writer = std::make_unique<Encoder>();
+    auto& encoder = writer->codec;
+    std::vector<unsigned char> row(3*width);
+    encoder.err = jpeg_std_error(&errors->errors);
+    errors->errors.error_exit = jpegError;
+    if (setjmp(errors->jump)) throw std::runtime_error("preview encode failed");
+    jpeg_create_compress(&encoder);
+    jpeg_mem_dest(&encoder,&writer->data,&writer->size);
+    encoder.image_width = width;
+    encoder.image_height = height;
+    encoder.input_components = 3;
+    encoder.in_color_space = JCS_RGB;
+    jpeg_set_defaults(&encoder);
+    jpeg_set_quality(&encoder,75,TRUE);
+    jpeg_start_compress(&encoder,TRUE);
+    // Box filter one output row at a time. Never enlarge a source image.
+    while (encoder.next_scanline < height)
+    {
+        const auto y = encoder.next_scanline;
+        for (unsigned x = 0; x < width; ++x)
+        {
+            unsigned sum[3]{}, count = 0;
+            for (unsigned j=y*rgb.height/height; j<(y+1)*rgb.height/height; ++j)
+                for (unsigned i=x*rgb.width/width; i<(x+1)*rgb.width/width; ++i)
+                {
+                    const auto* pixel = rgb.pixels.data()+3*(j*rgb.width+i);
+                    for (int c=0;c<3;++c) sum[c]+=pixel[c];
+                    ++count;
+                }
+            for (int c=0;c<3;++c) row[3*x+c]=sum[c]/count;
+        }
+        auto* data = row.data();
+        jpeg_write_scanlines(&encoder,&data,1);
+    }
+    jpeg_finish_compress(&encoder);
+    return {writer->data,writer->data+writer->size};
 }
 } // namespace drive

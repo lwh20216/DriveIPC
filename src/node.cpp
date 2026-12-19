@@ -111,7 +111,8 @@ void deliver(Loan& loan,Trace& trace,uint64_t sourceUs,bool result)
 void publisher(const Options& args, const std::string& session, Trace& log, bool stress)
 {
     const auto stream = kind(args.get("stream", "stress"));
-    iox::popo::UntypedPublisher publisher(topic(session, stream), publishOptions(args.get("qos") == "block"));
+    const bool block=args.get("qos")=="block";
+    iox::popo::UntypedPublisher publisher(topic(session, stream), publishOptions(block));
     std::unique_ptr<Dataset> dataset;
     std::vector<Event> frames;
     uint64_t origin=0,end=0;
@@ -163,7 +164,10 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
                 throw std::runtime_error("replay sequence overflow");
             seq = f.sequence ? base+f.sequence : seq+1;
             stamp = f.stamp+loop*period;
-            Loan packet(publisher, f.size);
+            // WAIT_FOR_CONSUMER applies at publish, but several streams can exhaust
+            // their common size class before publish. Bound this separate wait.
+            Loan packet(publisher,f.size,dataset && block ? 500000000ULL : 0);
+            if (packet.waitNs()) log.event("loan_wait_ns",stream,seq,f.size,packet.waitNs());
             auto* head = packet.data();
             if (!head)
             {

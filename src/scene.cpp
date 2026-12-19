@@ -23,22 +23,36 @@ void number(std::ostream& out, double value)
         out << "null";
 }
 
+// One contiguous string, written to both the atomic snapshot and the archive.
+void base64(std::ostream& out,const unsigned char* bytes,size_t count)
+{
+    constexpr char alphabet[]="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result((count+2)/3*4,'=');
+    for (size_t i=0,j=0;i<count;i+=3,j+=4)
+    {
+        const uint32_t word=(bytes[i]<<16) | (i+1<count ? bytes[i+1]<<8 : 0) | (i+2<count ? bytes[i+2] : 0);
+        result[j]=alphabet[word>>18];
+        result[j+1]=alphabet[(word>>12)&63];
+        if (i+1<count) result[j+2]=alphabet[(word>>6)&63];
+        if (i+2<count) result[j+3]=alphabet[word&63];
+    }
+    out << result;
+}
+
 void geometry(std::ostream& out, const std::vector<unsigned char>& body, size_t start, size_t end)
 {
+    static_assert(sizeof(SpatialPoint)==16 && sizeof(float)==4,"XYZI wire layout");
     if (start > end || end > body.size() || (end-start) % sizeof(SpatialPoint))
         throw std::runtime_error("invalid geometry result length");
-    out << std::setprecision(5) << ",\"points\":[";
-    for (size_t i = start; i < end; i += sizeof(SpatialPoint))
-    {
-        if (i > start) out << ',';
-        const auto item = readValue<SpatialPoint>(body.data(),body.size(),i);
-        out << '[';
-        number(out,item.x); out << ',';
-        number(out,item.y); out << ',';
-        number(out,item.z); out << ',';
-        number(out,item.value); out << ']';
-    }
-    out << ']' << std::setprecision(12);
+    out << ",\"point_count\":" << (end-start)/16 << ",\"points_f32le\":\"";
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+    std::vector<unsigned char> little(body.begin()+start,body.begin()+end);
+    for (auto i=little.begin();i!=little.end();i+=4) std::reverse(i,i+4);
+    base64(out,little.data(),little.size());
+#else
+    base64(out,body.data()+start,end-start);
+#endif
+    out << '"';
 }
 
 void box(std::ostream& out, const Box3d& b)
@@ -77,8 +91,8 @@ void preview(std::ostream& out, const std::vector<unsigned char>& body)
     const auto meta = readValue<VisionMeta>(body.data(),body.size(),sizeof(Result));
     const auto start = sizeof(Result)+sizeof(meta);
     const auto offset = start+meta.count*sizeof(Detection);
-    if (!meta.previewWidth || meta.previewWidth > 320 || !meta.previewHeight || meta.previewHeight > 240
-        || meta.count > MAX_BOXES || offset+meta.previewWidth*meta.previewHeight != body.size())
+    if (!meta.previewWidth || meta.previewWidth > 600 || !meta.previewHeight || meta.previewHeight > 600
+        || meta.count > MAX_BOXES || offset+2 > body.size() || body[offset]!=0xff || body[offset+1]!=0xd8)
         throw std::runtime_error("invalid vision preview");
     out << ",\"model\":" << (meta.modelEnabled ? "\"NanoDet\"" : "null")
         << ",\"image_w\":" << meta.width << ",\"image_h\":" << meta.height << ",\"detections\":[";
@@ -93,10 +107,8 @@ void preview(std::ostream& out, const std::vector<unsigned char>& body)
         out << ",\"bottom\":"; number(out,d.bottom);
         out << '}';
     }
-    constexpr char hex[] = "0123456789abcdef";
-    out << "],\"thumbnail\":{\"w\":" << meta.previewWidth << ",\"h\":" << meta.previewHeight << ",\"gray_hex\":\"";
-    for (size_t i = offset; i < body.size(); ++i)
-        out << hex[body[i] >> 4] << hex[body[i] & 15];
+    out << "],\"thumbnail\":{\"w\":" << meta.previewWidth << ",\"h\":" << meta.previewHeight << ",\"jpeg_b64\":\"";
+    base64(out,body.data()+offset,body.size()-offset);
     out << "\"}";
 }
 
@@ -110,6 +122,8 @@ void tracks(std::ostream& out, const std::vector<unsigned char>& body)
     if (meta.flags & SYNC_POSE) number(out,meta.ego.speed); else out << "null";
     if (meta.flags & SYNC_POSE)
         out << ",\"ego\":[" << meta.ego.x << ',' << meta.ego.y << ',' << meta.ego.yaw << ']';
+    if (meta.flags & SYNC_FOV)
+        out << ",\"camera_fov\":[" << meta.cameraX << ',' << meta.cameraY << ',' << meta.leftYaw << ',' << meta.rightYaw << ']';
     if (meta.flags & SYNC_RADAR_POSE)
         out << ",\"radar_pose\":[" << meta.radarPose.x << ',' << meta.radarPose.y << ',' << meta.radarPose.yaw << ']';
     out << ",\"objects\":[";
@@ -122,7 +136,12 @@ void tracks(std::ostream& out, const std::vector<unsigned char>& body)
         out << ",\"id\":" << item.id << ",\"class\":\"" << labelName(item.label)
             << "\",\"hits\":" << item.hits << ",\"flags\":" << item.flags
             << ",\"score\":";
-        if (item.flags & TRACK_CAMERA) number(out,item.score); else out << "null";
+        if (item.flags & TRACK_CAMERA)
+        {
+            number(out,item.score);
+            out << ",\"detection_index\":" << item.detectionIndex;
+        }
+        else out << "null";
         out << ",\"radar_power\":";
         if (item.flags & TRACK_RADAR) number(out,item.radarValue); else out << "null";
         out << ",\"vx_mps\":";
@@ -187,7 +206,7 @@ void SceneSink::flush()
     const auto temp = path_ + ".partial";
     std::ostringstream out;
     out.imbue(std::locale::classic());
-    out << std::setprecision(12) << "{\"schema\":3,\"observer_pid\":" << ::getpid() << ",\"streams\":{";
+    out << std::setprecision(12) << "{\"schema\":4,\"observer_pid\":" << ::getpid() << ",\"streams\":{";
     // Anchor the display to one fused LiDAR frame. Every secondary sample
     // carries its actual timestamp even when the matching history has expired.
     const auto fused=frames_.find(Kind::Tracks);

@@ -2,6 +2,7 @@
 
 #include "drive/core.hpp"
 #include "trace_index.hpp"
+#include "file_stamp.hpp"
 #include <QByteArray>
 #include <QImage>
 #include <QJsonArray>
@@ -21,6 +22,7 @@ class QTableWidget;
 class QVBoxLayout;
 class QCheckBox;
 class QComboBox;
+class QSpinBox;
 
 namespace console
 {
@@ -36,7 +38,9 @@ QString byteSize(double bytes);
 
 class RawTelemetry;
 class RouteView;
+class Trends;
 class BevView;
+class VisionView;
 
 class SubscriberPanel final : public QWidget
 {
@@ -56,7 +60,11 @@ class SubscriberPanel final : public QWidget
     void selectHistory(int index);
     void indexHistory();
     QString current_;
-    QByteArray latest_;
+    void render();
+    QJsonObject latest_;
+    FileStamp stamp_;
+    QDialog* large_;
+    BevView* expanded_;
     struct Snapshot { quint64 time; qint64 offset; };
     QList<Snapshot> snapshots_;
     int shownSnapshot_=-1;
@@ -72,10 +80,9 @@ class SubscriberPanel final : public QWidget
     QLabel* radar_;
     QLabel* pose_;
     QLabel* decision_;
-    QLabel* thumbnail_;
+    VisionView* thumbnail_;
     QLabel *targetStatus_, *radarStatus_;
     QTableWidget* targets_;
-    QCheckBox* allClusters_;
     QLabel* timeline_;
     QPlainTextEdit* raw_;
 };
@@ -112,6 +119,10 @@ class TelemetryPanel final : public QWidget
     QTableWidget* secondary_ = nullptr;
     QTableWidget* mappings_ = nullptr;
     RouteView* route_ = nullptr;
+    Trends* trends_ = nullptr;
+    QString focus_;
+    QLabel* detail_ = nullptr;
+    QSpinBox* chunkPage_ = nullptr;
     RawTelemetry* raw_;
 };
 } // namespace console

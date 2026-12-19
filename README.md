@@ -45,7 +45,9 @@ python3 tests/verify_capture.py runs/route-a/capture.drive "$A" --pipeline
 build/drive-console --open-run runs/route-a
 ```
 
-每次运行使用新的输出目录。程序自行启动和关闭配套的 RouDi，实例之间互斥。回放默认按原速、阻塞式队列运行。`--duration 10` 限制输入时间，`--no-record` 关闭录像，`--model off` 只做相机解码和灰度预览。更多选项见 [部署说明](docs/DATASETS.md)。
+每次运行使用新的输出目录。程序自行启动和关闭配套的 RouDi，实例之间互斥。回放默认按原速、阻塞式队列运行。`--duration 10` 限制输入时间，`--no-record` 关闭录像，`--model off` 保留相机解码和彩色预览，跳过模型推理。更多选项见 [部署说明](docs/DATASETS.md)。
+
+在[工作台](docs/CONSOLE.md)点击拓扑节点查看收发关系，双击共享内存页的样本对照多个读者的持有时间。运行 `build/drive-console --trace docs/lidar-196.tsv` 可直接查看单帧事件，无需数据集或 RouDi。
 
 ## 验证边界
 

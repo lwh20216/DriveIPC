@@ -5,9 +5,9 @@
 
 namespace drive
 {
-constexpr uint32_t TRACKS_FORMAT = 0x324b5254;
+constexpr uint32_t TRACKS_FORMAT = 0x334b5254;
 constexpr uint32_t TRACK_RADAR = 1U, TRACK_VELOCITY = 2U, TRACK_CAMERA = 4U, TRACK_CONFIRMED = 8U;
-constexpr uint32_t SYNC_RADAR_POSE = 32U;
+constexpr uint32_t SYNC_RADAR_POSE = 32U, SYNC_FOV = 64U;
 constexpr uint32_t SYNC_POSE = 1U, SYNC_CAMERA = 2U, SYNC_RADAR = 4U, SYNC_CALIBRATED = 8U, SYNC_DEADLINE = 16U;
 
 struct TrackMeta
@@ -15,6 +15,7 @@ struct TrackMeta
     uint64_t cameraUs, radarUs, poseBeforeUs, poseAfterUs;
     Vehicle ego, radarPose;
     uint32_t flags, count;
+    float cameraX, cameraY, leftYaw, rightYaw; // rays in the reference LiDAR ego frame
 };
 
 struct Track
@@ -24,6 +25,7 @@ struct Track
     uint32_t id;
     int32_t label;
     uint32_t flags, hits;
+    int32_t detectionIndex; // -1 without a camera match
 };
 
 struct FusionFrame

@@ -1,4 +1,5 @@
 #include "telemetry_table.hpp"
+#include "file_stamp.hpp"
 #include "console_views.hpp"
 
 #include <QAbstractTableModel>
@@ -188,22 +189,25 @@ class RawTelemetry::View
         status_=new QLabel(owner);
         status_->setProperty("muted",true);
         tools->addWidget(status_);
+        auto* actions=new QHBoxLayout;
+        layout->addLayout(actions);
         tools->addStretch();
         page_=new QSpinBox(owner);
         page_->setRange(1,1);
         page_->setPrefix("页 ");
         page_->setToolTip("每页 256 行。表头对当前页排序。");
-        tools->addWidget(page_);
+        actions->addWidget(page_);
         follow_=new QPushButton("跟随最新",owner);
         follow_->setCheckable(true);
         follow_->setChecked(true);
-        tools->addWidget(follow_);
+        actions->addWidget(follow_);
+        actions->addStretch();
         auto* detail=new QPushButton("完整行",owner);
         auto* open=new QPushButton("源文件",owner);
         detail->setToolTip("查看选中记录的全部字段和完整原始行");
         open->setToolTip("打开完整原始监控文件");
-        tools->addWidget(detail);
-        tools->addWidget(open);
+        actions->addWidget(detail);
+        actions->addWidget(open);
 
         model_=new TableModel(owner);
         proxy_=new NumericSort(model_,owner);
@@ -271,6 +275,7 @@ class RawTelemetry::View
             offsets_.clear();
             scanPosition_=0;
             snapshot_.clear();
+            stamp_={};
             header_.clear();
             append_=traces || name=="pool-history.tsv";
             maps_=name=="maps.tsv";
@@ -283,6 +288,7 @@ class RawTelemetry::View
         if (path_.isEmpty() || !file.open(QIODevice::ReadOnly))
         {
             status_->setText("暂无采样");
+            stamp_={}; lastPage_=-1; offsets_.clear(); scanPosition_=0; header_.clear();
             if (model_->rowCount()) model_->replace({},{});
             return;
         }
@@ -300,20 +306,22 @@ class RawTelemetry::View
         }
         else
         {
+            if (!stamp_.changed(file) && lastPage_>=0) return;
             const auto input=file.readAll();
             if (input==snapshot_ && lastPage_>=0) return;
             snapshot_=input;
             offsets_.clear();
             scanPosition_=0;
-            file.seek(0);
+            QBuffer buffer(&snapshot_);
+            buffer.open(QIODevice::ReadOnly);
             header_.clear();
-            index(file);
+            index(buffer);
             showPage(true);
         }
     }
 
   private:
-    void index(QFile& file)
+    void index(QIODevice& file)
     {
         if (!scanPosition_)
         {
@@ -388,6 +396,13 @@ class RawTelemetry::View
             table_->sortByColumn(std::max<qsizetype>(0,time),Qt::AscendingOrder);
             shownHeaders_=headings;
         }
+        for (int col=0;col<model_->columnCount();++col)
+        {
+            int width=table_->columnWidth(col);
+            for (int row=0;row<model_->rowCount();++row)
+                width=std::max(width,table_->fontMetrics().horizontalAdvance(model_->record(row).fields.value(col))+18);
+            if (width>table_->columnWidth(col)) table_->setColumnWidth(col,width);
+        }
         if (!focused.isEmpty())
             for (int row=0;row<model_->rowCount();++row)
                 if (key(model_->record(row))==focused)
@@ -433,6 +448,7 @@ class RawTelemetry::View
     QString folder_,path_;
     QStringList processFiles_,shownHeaders_,header_;
     QByteArray snapshot_,rawHeader_;
+    FileStamp stamp_;
     QList<qint64> offsets_;
     qint64 scanPosition_=0;
     qsizetype lastPageRows_=0;

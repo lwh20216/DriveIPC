@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Check every recorded packet against source payload and UTC time."""
 import argparse
+import base64
+import struct
 import json
 import math
 from collections import defaultdict, Counter
@@ -71,11 +73,11 @@ def verify_pipeline(replay, counts):
     streams = scene["streams"]
     assert scene["observer_pid"] > 0 and derived.keys() == streams.keys()
     vision = streams["vision"]["thumbnail"]
-    assert len(bytes.fromhex(vision["gray_hex"])) == vision["w"]*vision["h"] > 0
+    check_preview(vision)
     cloud = streams["cloud"]
-    assert cloud["points"] and cloud["point_format"]=="xyzi" and "obstacles" in cloud
+    assert scene_points(cloud) and cloud["point_format"]=="xyzi" and "obstacles" in cloud
     radar = streams["radar_summary"]
-    assert radar["calibrated"] and radar["points"] and streams["tracks"]["pose_valid"]
+    assert radar["calibrated"] and scene_points(radar) and streams["tracks"]["pose_valid"]
     snapshots = aligned = 0
     with (replay/"scene-history.jsonl").open() as history:
         for line in history:
@@ -95,6 +97,23 @@ def verify_pipeline(replay, counts):
     assert (replay/"processes.tsv").exists() and (replay/"pool-history.tsv").stat().st_size>100
     return {"checked_snapshots": snapshots, "radar_pose_snapshots": aligned,
             "topics": len(expected), "verified_deliveries": audit["releases"]}
+
+
+def scene_points(stream):
+    if "points_f32le" not in stream:
+        return stream["points"]
+    raw = base64.b64decode(stream["points_f32le"], validate=True)
+    assert len(raw) == 16*stream["point_count"]
+    return list(struct.iter_unpack("<ffff", raw))
+
+
+def check_preview(vision):
+    assert vision["w"] > 0 and vision["h"] > 0
+    if "jpeg_b64" in vision:
+        image = base64.b64decode(vision["jpeg_b64"], validate=True)
+        assert image.startswith(bytes.fromhex("ffd8")) and image.endswith(bytes.fromhex("ffd9"))
+    else:
+        assert len(bytes.fromhex(vision["gray_hex"])) == vision["w"]*vision["h"]
 
 
 if __name__ == "__main__":

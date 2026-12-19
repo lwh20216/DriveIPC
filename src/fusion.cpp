@@ -13,7 +13,7 @@ namespace
 {
 constexpr double PI = 3.14159265358979323846;
 constexpr uint64_t CAMERA_WINDOW = 70000, RADAR_WINDOW = 55000, POSE_WINDOW = 45000, MAX_WAIT = 600000;
-static_assert(sizeof(TrackMeta) == 120 && sizeof(Track) == 64 && sizeof(Decision) == 40, "perception wire layout");
+static_assert(sizeof(TrackMeta) == 136 && sizeof(Track) == 68 && sizeof(Decision) == 40, "perception wire layout");
 
 uint64_t distanceUs(uint64_t a, uint64_t b) { return a > b ? a-b : b-a; }
 
@@ -264,7 +264,7 @@ class Fusion::Impl
                 throw std::runtime_error("invalid point-cloud output");
             FusionFrame frame{h,{},{}};
             for (const auto& box : readArray<Box3d>(data,start,meta.boxes))
-                if (boxValid(box)) frame.tracks.push_back({box,0,0,0,0,0,-1,0,0});
+                if (boxValid(box)) frame.tracks.push_back({box,0,0,0,0,0,-1,0,0,-1});
             clouds_.push_back(std::move(frame));
         }
     }
@@ -316,7 +316,20 @@ class Fusion::Impl
         uint64_t before = 0, after = 0;
         Vehicle cameraPose{};
         if (camera_.valid && (meta.flags & SYNC_CAMERA) && interpolate(vision->stamp,cameraPose,before,after))
+        {
             associateCamera(frame.tracks,meta.ego,*vision,cameraPose);
+            const auto origin = toEgo(meta.ego,toWorld(cameraPose,camera_.origin));
+            const auto bearing = [&](double u) {
+                const double x = (u-camera_.cx)/camera_.fx;
+                const auto& r = camera_.rotation;
+                return std::atan2(r[3]*x+r[5],r[0]*x+r[2])+cameraPose.yaw-meta.ego.yaw;
+            };
+            meta.cameraX=origin.x;
+            meta.cameraY=origin.y;
+            meta.leftYaw=bearing(0);
+            meta.rightYaw=bearing(vision->value.image.width);
+            meta.flags |= SYNC_FOV;
+        }
         if (radar && interpolate(radar->stamp,meta.radarPose,before,after))
         {
             meta.flags |= SYNC_RADAR_POSE;
@@ -354,6 +367,7 @@ class Fusion::Impl
             if (object.flags & TRACK_CAMERA || used[match.b]) continue;
             used[match.b] = true;
             object.flags |= TRACK_CAMERA;
+            object.detectionIndex = static_cast<int32_t>(match.b);
             object.label = boxes[match.b].label;
             object.score = boxes[match.b].score;
         }

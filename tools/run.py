@@ -179,7 +179,7 @@ def stats(run):
     published, ingress, read_times, publish_times = {}, {}, {}, {}
     mismatch = set()
     completed = 0
-    counts = dict.fromkeys(("loan_failed","overflow_observed","recovered"),0)
+    counts = dict.fromkeys(("loan_failed","loan_wait_ns","overflow_observed","recovered"),0)
 
     def identity(row):
         return row["segment"], row["offset"], row["bytes"], row.get("crc32",""), row["utc_us"]
@@ -298,8 +298,8 @@ def stats(run):
     # Each sample is the sum of the inspected C++ processes and RouDi.
     # Skip incomplete snapshots, e.g. the first CPU observation per PID.
     usage = [line.split("\t") for line in read(run/"resources.tsv").splitlines()[1:]]
-    cpu = [float(row[2]) for row in usage if len(row)==4]
-    pss = [int(row[3]) for row in usage if len(row)==4]
+    cpu = [float(row[2]) for row in usage if len(row)>=4]
+    pss = [int(row[3]) for row in usage if len(row)>=4]
     return {"streams":streams, "same_chunk_fanout_samples":sum(fanout.values()),
             "resources":{"samples":len(cpu), "cpu_pct_p50":percentile(cpu,.50),
                          "cpu_pct_p95":percentile(cpu,.95), "peak_sampled_pss_kib":max(pss,default=None)},
@@ -309,7 +309,7 @@ def stats(run):
             "read_p95_ns":{s:percentile(v,.95) for s,v in read_times.items()},
             "publish_call_p95_ns":{s:percentile(v,.95) for s,v in publish_times.items()},
             "perception":perception, "published":{stream:len(items) for stream,items in published.items()},
-            "loan_failures":counts["loan_failed"], "overflow_observations":counts["overflow_observed"],
+            "loan_waits":counts["loan_wait_ns"], "loan_failures":counts["loan_failed"], "overflow_observations":counts["overflow_observed"],
             "pool_recoveries":counts["recovered"]}
 
 
@@ -376,8 +376,10 @@ def supervise(args, out):
                             pss = sum(int(r["pss_kib"]) for r in rows)
                             with (out/"resources.tsv").open("a") as log:
                                 if not log.tell():
-                                    log.write("monotonic_ns\tprocesses\tcpu_pct\tpss_kib\n")
-                                log.write(f"{time.monotonic_ns()}\t{len(rows)}\t{cpu:.4f}\t{pss}\n")
+                                    log.write("monotonic_ns\tprocesses\tcpu_pct\tpss_kib\tshm_bytes\n")
+                                system = dict(line.split("\t") for line in read(out/"system.tsv").splitlines() if line.count("\t")==1)
+                                shm = system.get("dev_shm_used_bytes", "")
+                                log.write(f"{time.monotonic_ns()}\t{len(rows)}\t{cpu:.4f}\t{pss}\t{shm}\n")
         pools = out / "pools.tsv"
         if pools.exists():
             content = read(pools)

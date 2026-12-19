@@ -158,12 +158,26 @@ iox::capro::ServiceDescription topic(const std::string& session, Kind stream)
     return {"DriveIPC", iox::capro::IdString_t{iox::cxx::TruncateToCapacity, session.c_str()},
             iox::capro::IdString_t{iox::cxx::TruncateToCapacity, name(stream)}};
 }
-Loan::Loan(iox::popo::UntypedPublisher& p, uint32_t length) : publisher_(p)
+Loan::Loan(iox::popo::UntypedPublisher& p, uint32_t length, uint64_t timeoutNs) : publisher_(p)
 {
     if (length > MAX_BYTES) throw std::runtime_error("maximum payload exceeded");
-    auto result = p.loan(sizeof(Header) + length, alignof(Header));
-    if (!result.has_error())
-        data_ = new(result.value()) Header{MAGIC, Kind::Stress, 0, 0, 0, length, 0};
+    uint64_t start=0;
+    while (true)
+    {
+        auto result = p.loan(sizeof(Header) + length, alignof(Header));
+        if (!result.has_error())
+        {
+            data_ = new(result.value()) Header{MAGIC, Kind::Stress, 0, 0, 0, length, 0};
+            break;
+        }
+        if (!timeoutNs || result.get_error()!=iox::popo::AllocationError::RUNNING_OUT_OF_CHUNKS) break;
+        if (!start) start=ns();
+        const auto now=ns();
+        if (!running() || now-start>=timeoutNs) break;
+        waitUntil(now+std::min<uint64_t>(5000000,timeoutNs-(now-start)));
+        if (!running()) break;
+    }
+    if (start) waitNs_=ns()-start;
 }
 Loan::~Loan() { if (data_) publisher_.release(data_); }
 Header* Loan::data() const { return data_; }

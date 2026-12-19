@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(DriveIPC VERSION 3.2.0 LANGUAGES CXX)
+project(DriveIPC VERSION 3.3.0 LANGUAGES CXX)
 
 option(DRIVE_QT "Build the optional Qt engineering console" OFF)
 option(DRIVE_VISION "Enable NanoDet CPU inference via ONNX Runtime" ON)
@@ -61,7 +61,7 @@ target_link_libraries(drive-chunk-bench PRIVATE iceoryx_posh::iceoryx_posh)
 
 if(DRIVE_QT)
     find_package(Qt6 6.4 REQUIRED COMPONENTS Widgets)
-    add_library(drive-views STATIC src/console_views.cpp src/run_storage.cpp src/bev_view.cpp src/telemetry_table.cpp src/trace_index.cpp)
+    add_library(drive-views STATIC src/console_views.cpp src/run_storage.cpp src/bev_view.cpp src/vision_view.cpp src/route_view.cpp src/monitor_charts.cpp src/telemetry_table.cpp src/trace_index.cpp)
     drive_target(drive-views 17)
     target_include_directories(drive-views PUBLIC src)
     target_link_libraries(drive-views PUBLIC drive-core Qt6::Widgets)

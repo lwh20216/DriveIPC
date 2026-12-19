@@ -10,7 +10,7 @@ import sys
 import tempfile
 import time
 import zlib
-from verify_capture import verify, verify_pipeline
+from verify_capture import verify, verify_pipeline, scene_points, check_preview
 from run import stats
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -189,12 +189,15 @@ def main():
         assert tracked["pose_valid"] and 0 < tracked["radar_us"]-tracked["utc_us"] < 55001
         target = next(item for item in tracked["objects"] if item["radar_power"] is not None)
         assert abs(target["radar_power"]-240/255)<1e-5 and "radial_mps" not in target
-        peaks = result["radar_summary"]["points"]
+        preview = result["vision"]["thumbnail"]
+        assert "jpeg_b64" in preview
+        check_preview(preview)
+        peaks = scene_points(result["radar_summary"])
         assert len(peaks)==3 and abs(peaks[1][0])<.01 and abs(peaks[1][1]+20)<.03
         assert peaks[2][0]<-22 and abs(peaks[2][3]-230/255)<1e-5
         assert result["pose"]["distance_m"]==8 and len(result["pose"]["history"])>1
         assert result["cloud"]["point_format"]=="xyzi" and result["cloud"]["valid_points"]>0
-        assert all(len(point)==4 for point in result["cloud"]["points"])
+        assert all(len(point)==4 for point in scene_points(result["cloud"]))
         assert target["id"] == result["decision"]["track_id"] and abs(target["vx_mps"])<.3
         assert result["decision"]["count"] == 2 and result["decision"]["ttc_s"] < 1
         legacy = output/"legacy.drive"

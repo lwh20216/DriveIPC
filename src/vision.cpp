@@ -163,7 +163,7 @@ VisionDetector::~VisionDetector() = default;
 
 Processed VisionDetector::process(const Header& h)
 {
-    const auto image = decodeCamera(h, bool(model_));
+    const auto image = decodeCamera(h,true);
     Processed result;
     std::vector<Detection> detections;
 #ifdef DRIVE_VISION
@@ -176,19 +176,21 @@ Processed VisionDetector::process(const Header& h)
 #endif
     result.summary = {detections.size(),detections.empty() ? 0 : detections.front().score,double(image.width),double(image.height)};
     result.format = VISION_FORMAT;
-    const VisionMeta meta{image.width,image.height,224,std::max(1U,std::min(150U,224*image.height/image.width)),
-                          static_cast<uint32_t>(detections.size()),model_ ? 1U : 0U};
-    const auto pixels = meta.previewWidth*meta.previewHeight;
-    result.detail.reserve(sizeof(meta)+detections.size()*sizeof(Detection)+pixels);
+    const double scale = std::min(1.,600./std::max(image.width,image.height));
+    VisionMeta meta{image.width,image.height,std::max(1U,unsigned(std::round(scale*image.width))),
+                    std::max(1U,unsigned(std::round(scale*image.height))),
+                    static_cast<uint32_t>(detections.size()),model_ ? 1U : 0U};
+    auto preview = jpegPreview(image,meta.previewWidth,meta.previewHeight);
+    while (preview.size()>120*1024)
+    {
+        meta.previewWidth=std::max(1U,meta.previewWidth/2);
+        meta.previewHeight=std::max(1U,meta.previewHeight/2);
+        preview=jpegPreview(image,meta.previewWidth,meta.previewHeight);
+    }
+    result.detail.reserve(sizeof(meta)+detections.size()*sizeof(Detection)+preview.size());
     appendBytes(result.detail,&meta,sizeof(meta));
     appendBytes(result.detail,detections.data(),detections.size()*sizeof(Detection));
-    for (unsigned y = 0; y < meta.previewHeight; ++y)
-        for (unsigned x = 0; x < meta.previewWidth; ++x)
-        {
-            const auto index = (y*image.height/meta.previewHeight)*image.width+x*image.width/meta.previewWidth;
-            const auto* p = &image.pixels[index*(model_ ? 3 : 1)];
-            result.detail.push_back(model_ ? (77U*p[0]+150U*p[1]+29U*p[2])>>8 : *p);
-        }
+    appendBytes(result.detail,preview.data(),preview.size());
     return result;
 }
 } // namespace drive

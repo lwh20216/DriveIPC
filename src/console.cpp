@@ -1,3 +1,4 @@
+#include "theme.hpp"
 #include "console_views.hpp"
 #include "run_storage.hpp"
 #include <QMessageBox>
@@ -61,6 +62,7 @@
 #include <functional>
 #include <iterator>
 #include <optional>
+#include <limits>
 
 namespace
 {
@@ -73,7 +75,7 @@ const QStringList STREAM_NAMES{"camera","lidar","radar","state"};
 const Frames NO_FRAMES{-1,-1,-1,-1};
 const char* const ROUTE_B = "boreas-2025-02-22-11-24";
 const char* const BOREAS = "boreas-2024-12-04-14-44";
-constexpr int LAYOUT_VERSION=2;
+constexpr int LAYOUT_VERSION=3;
 
 QString elapsedLabel(uint64_t milliseconds)
 {
@@ -199,7 +201,7 @@ QImage lidarImage(const QByteArray& cloud,const QString& coordinateLabel)
 {
     if (cloud.isEmpty()) return {};
     QImage image(614,436,QImage::Format_RGB32);
-    image.fill(QColor("#102538"));
+    image.fill(QColor("#09121e"));
     QPainter p(&image);
     const auto point=[](float x,float y){return QPointF(307-5*y,338-5*x);};
     for (int x=-10;x<=60;x+=10)
@@ -230,6 +232,7 @@ QImage lidarImage(const QByteArray& cloud,const QString& coordinateLabel)
     }
     p.setPen(QPen(QColor("#ecf4f7"),2));
     p.drawEllipse(point(0,0),4,4);
+    auto type=p.font(); type.setPixelSize(25); p.setFont(type);
     p.drawText(QPointF(18,32),coordinateLabel);
     return image;
 }
@@ -238,7 +241,7 @@ QImage trajectoryImage(const QVector<drive::Vehicle>& poses,int index)
 {
     if (poses.empty() || index<0 || index>=poses.size()) return {};
     QImage image(614,436,QImage::Format_RGB32);
-    image.fill(QColor("#102538"));
+    image.fill(QColor("#09121e"));
     QPainter p(&image);
     p.setRenderHint(QPainter::Antialiasing);
     auto minX=poses.front().x, maxX=minX, minY=poses.front().y, maxY=minY;
@@ -279,6 +282,7 @@ QImage trajectoryImage(const QVector<drive::Vehicle>& poses,int index)
     p.setPen(QPen(QColor("#f5a978"),2.2));
     const auto& now=poses.at(index);
     p.drawLine(current,current+QPointF(std::cos(now.yaw),-std::sin(now.yaw))*20);
+    auto type=p.font(); type.setPixelSize(26); p.setFont(type);
     p.setPen(QColor("#cfe0e7"));
     p.drawText(QPointF(21,34),QString("北 ↑    %1 km/h   ·   航向 %2°").arg(now.speed*3.6,0,'f',1)
                .arg(now.yaw*180/3.141592653589793,0,'f',1));
@@ -288,30 +292,6 @@ QImage trajectoryImage(const QVector<drive::Vehicle>& poses,int index)
     return image;
 }
 
-const char* const WINDOW_STYLE = R"qt(
-    QWidget { background:#f2f6fa; color:#153047; }
-    QLabel#title { font-size:26px; font-weight:bold; }
-    QLabel#status { background:#deeef3; color:#126074; padding:5px 11px; border-radius:5px; }
-    QLabel[muted="true"] { color:#4e6474; }
-    QWidget[card="true"],QWidget[card="true"] QLabel { background:#fff; }
-    QWidget[card="true"] { border-radius:5px; }
-    QLabel[value="true"] { color:#16455b; font-size:14px; font-weight:bold; }
-    QLabel[screen="true"] { background:#102538; color:#e7f4f7; }
-    QPushButton,QToolButton { background:white; border:1px solid #bdceda; border-radius:5px; padding:6px 11px; }
-    QPushButton:hover,QToolButton:hover { background:#dceef3; }
-    QPushButton:disabled,QToolButton:disabled { background:#e8edf1; color:#687985; }
-    QPushButton#primary:enabled { background:#126c81; border-color:#126c81; color:white; font-weight:bold; }
-    QPushButton#primary:hover { background:#095a70; }
-    QTabWidget::pane { border:1px solid #ccd9e3; }
-    QTabBar::tab { background:#e5eef4; padding:5px 14px; margin-right:2px; }
-    QTabBar::tab:selected { background:white; color:#12667b; border-bottom:2px solid #168098; }
-    QPlainTextEdit,QTableView,QListWidget { background:white; alternate-background-color:#f4f8fb; border:1px solid #d6e2eb; }
-    QDockWidget::title { background:#dfeaf2; padding:5px 7px; font-weight:bold; }
-    QHeaderView::section { background:#e3eef4; color:#173751; padding:6px; border:0; border-right:1px solid #cfdce5; }
-    QProgressBar { background:#e5edf2; color:#173751; text-align:center; border:1px solid #ccdce5; border-radius:4px; }
-    QProgressBar::chunk { background:#88cbd2; }
-)qt";
-
 class Dashboard final : public QMainWindow
 {
   public:
@@ -319,7 +299,7 @@ class Dashboard final : public QMainWindow
     {
         setWindowTitle("DriveIPC · 多传感器 IPC 工作台");
         const auto available=QApplication::primaryScreen()->availableGeometry().size();
-        resize(std::min(1440,available.width()),std::min(890,available.height()));
+        resize(std::min(1920,available.width()),std::min(1080,available.height()));
         root_=qEnvironmentVariable("DRIVE_ROOT",QStringLiteral(DRIVE_SOURCE_DIR));
         binary_=QCoreApplication::applicationDirPath();
         runs_=fileIn(root_,"runs");
@@ -368,6 +348,10 @@ class Dashboard final : public QMainWindow
         });
         useRecording_=menu->addAction("使用本次运行的录制",this,[this] { selectDataset(fileIn(current_,"capture.drive"),true); });
         datasetButton_=new QToolButton(this);
+        auto* brand=new QLabel("DriveIPC");
+        brand->setObjectName("brand");
+        toolbar->addWidget(brand);
+        datasetButton_->setObjectName("scenePicker");
         datasetButton_->setText("数据场景");
         datasetButton_->setMenu(menu);
         datasetButton_->setPopupMode(QToolButton::InstantPopup);
@@ -375,6 +359,7 @@ class Dashboard final : public QMainWindow
         source_=new QLabel("请选择数据场景");
         source_->setProperty("muted",true);
         source_->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        source_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
         toolbar->addWidget(source_,1);
         run_=button(toolbar,"运行场景",[this] { start("replay"); });
         run_->setObjectName("primary");
@@ -387,6 +372,7 @@ class Dashboard final : public QMainWindow
         pauseShortcut->setContext(Qt::ApplicationShortcut);
         connect(pauseShortcut,&QShortcut::activated,pause_,&QPushButton::click);
         stop_=button(toolbar,"停止",[this] { worker_.terminate(); });
+        stop_->setObjectName("stop");
         storage_=button(toolbar,"清理缓存/录像",[this] { manageStorage(); });
         toolbar->addWidget(status_);
         auto* timeBar=new QHBoxLayout;
@@ -400,7 +386,7 @@ class Dashboard final : public QMainWindow
         frames_->setToolTip("拖动定位。正在运行时定位会从选中时刻重启回放链路。");
         timeBar->addWidget(frames_,1);
         frameLabel_=new QLabel("00:00.0 / 00:00.0");
-        frameLabel_->setMinimumWidth(137);
+        frameLabel_->setProperty("mono",true);
         timeBar->addWidget(frameLabel_);
         speed_=new QComboBox;
         speed_->setObjectName("replaySpeed");
@@ -431,7 +417,7 @@ class Dashboard final : public QMainWindow
         });
         createPublisher();
         subscriber_=new console::SubscriberPanel;
-        dock(1,"订阅端 · 处理结果",subscriber_);
+        dock(1,"03    订阅端   /   处理结果",subscriber_);
         createMonitoring();
         createExperiments();
         createHistory();
@@ -464,7 +450,6 @@ class Dashboard final : public QMainWindow
         }
         if (!restored) QTimer::singleShot(60,this,[this] { balanceDocks(); });
 
-        setStyleSheet(WINDOW_STYLE);
 
         worker_.setProcessChannelMode(QProcess::MergedChannels);
         connect(&worker_,&QProcess::readyReadStandardOutput,this,[this] { readOutput(); });
@@ -580,8 +565,8 @@ class Dashboard final : public QMainWindow
             removeDockWidget(panel);
         }
         addDockWidget(Qt::LeftDockWidgetArea,docks_[0]);
-        splitDockWidget(docks_[0],docks_[1],Qt::Horizontal);
-        addDockWidget(Qt::BottomDockWidgetArea,docks_[2]);
+        splitDockWidget(docks_[0],docks_[2],Qt::Horizontal);
+        splitDockWidget(docks_[2],docks_[1],Qt::Horizontal);
         addDockWidget(Qt::RightDockWidgetArea,docks_[3]);
         tabifyDockWidget(docks_[3],docks_[4]);
         docks_[3]->hide();
@@ -592,9 +577,11 @@ class Dashboard final : public QMainWindow
 
     void balanceDocks()
     {
-        resizeDocks({docks_[0],docks_[1]},{475,800},Qt::Horizontal);
-        resizeDocks({docks_[0],docks_[2]},{height()*3/5,std::clamp(height()/4,180,300)},Qt::Vertical);
+        const int left=std::min(width()*23/100,height()*42/100);
+        const int center=(width()-left)*47/100;
+        resizeDocks({docks_[0],docks_[2],docks_[1]},{left,center,width()-left-center},Qt::Horizontal);
     }
+
     QPushButton* button(QHBoxLayout* layout,const QString& title,std::function<void()> call)
     {
         auto* item=new QPushButton(title,this);
@@ -606,16 +593,23 @@ class Dashboard final : public QMainWindow
     QLabel* image(QGridLayout* layout,const QString& title,int row,int column,QLabel** label=nullptr)
     {
         auto* box=new QVBoxLayout;
+        auto* strip=new QHBoxLayout;
         auto* heading=new QLabel(title);
         if (label) *label=heading;
+        auto* badge=new QLabel;
+        badge->setProperty("badge",true);
+        strip->addWidget(heading);
+        strip->addStretch();
+        strip->addWidget(badge);
+        badges_[row==0 ? 0 : row==2 ? 2 : column ? 3 : 1]=badge;
         auto* data=new QLabel("等待数据");
         data->setAlignment(Qt::AlignCenter);
-        data->setMinimumSize(145,82);
+        data->setMinimumSize(88,48);
         data->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Ignored);
-        data->setStyleSheet("background:#102538;color:#e7f4f7;border-radius:5px;");
-        box->addWidget(heading);
+        data->setProperty("screen",true);
+        box->addLayout(strip);
         box->addWidget(data,1);
-        layout->addLayout(box,row,column);
+        layout->addLayout(box,row,column,1,row==1 ? 1 : 2);
         return data;
     }
 
@@ -624,15 +618,17 @@ class Dashboard final : public QMainWindow
         auto* page=new QWidget;
         auto* view=new QVBoxLayout(page);
         auto* images=new QGridLayout;
-        images->setRowStretch(0,1);
-        images->setRowStretch(1,1);
+        view->setContentsMargins(8,7,8,8);
+        images->setRowStretch(0,45);
+        images->setRowStretch(1,23);
+        images->setRowStretch(2,17);
         images->setColumnStretch(0,1);
         images->setColumnStretch(1,1);
         view->addLayout(images,1);
-        camera_=image(images,"相机 · 传感器图像",0,0);
-        lidar_=image(images,"激光雷达 · XYZ 俯视投影",0,1);
-        radar_=image(images,"毫米波雷达",1,0,&radarTitle_);
-        pose_=image(images,"车辆状态 · 实车位置与航向",1,1);
+        camera_=image(images,"CAM   /   相机原帧",0,0);
+        lidar_=image(images,"LiDAR   /   俯视",1,0);
+        pose_=image(images,"POSE   /   轨迹",1,1);
+        radar_=image(images,"RADAR   /   雷达强度",2,0,&radarTitle_);
         alignSource_=new QCheckBox("按订阅快照对照输入");
         alignSource_->setToolTip("按每路业务结果的采集时间查找对应输入。未匹配的流使用普通预览，不改变发布进度。");
         view->addWidget(alignSource_);
@@ -641,7 +637,7 @@ class Dashboard final : public QMainWindow
         sensorStatus_->setProperty("muted",true);
         sensorStatus_->setWordWrap(true);
         view->addWidget(sensorStatus_);
-        dock(0,"发布端",page);
+        dock(0,"01    发布端   /   原始输入",page);
     }
 
     void createMonitoring()
@@ -652,7 +648,7 @@ class Dashboard final : public QMainWindow
         const Page pages[]{Page::Topology,Page::Memory,Page::Resources};
         for (int i=0;i<3;++i)
             monitorTabs_->addTab(new console::TelemetryPanel(pages[i],traces_),labels[i]);
-        dock(2,"IPC 监控",monitorTabs_);
+        dock(2,"02    IPC 监控   /   iceoryx Classic",monitorTabs_);
     }
 
     void createExperiments()
@@ -913,6 +909,7 @@ class Dashboard final : public QMainWindow
         frames_->setEnabled(false);
         frames_->setRange(0,0);
         for (auto* panel : {camera_,lidar_,radar_,pose_}) renderImage(panel,{});
+        for (auto* badge:badges_) badge->clear();
         frameLabel_->clear();
         sensorStatus_->setText("选择数据场景查看发布端输入");
         sourceFile_.clear();
@@ -938,7 +935,7 @@ class Dashboard final : public QMainWindow
             const auto meta=capture ? QJsonObject{} : object(readFile(fileIn(QFileInfo(file).absolutePath(),"source.json")));
             radarLegend_="Navtech · 极坐标强度，无径向速度";
             const auto rates=meta["rates_hz"].toObject();
-            sceneRates_=rates.isEmpty() ? QString{} : QString("采集频率  相机 %1 · LiDAR %2 · 雷达 %3 · 状态 %4 Hz")
+            sceneRates_=rates.isEmpty() ? QString{} : QString("Hz   CAM %1  ·  LiDAR %2  ·  雷达 %3  ·  状态 %4")
                 .arg(rates["camera"].toDouble(),0,'f',1).arg(rates["lidar"].toDouble(),0,'f',1)
                 .arg(rates["radar"].toDouble(),0,'f',1).arg(rates["state"].toDouble(),0,'f',1);
             lidarFrame_="车头 ↑   车体坐标";
@@ -1064,6 +1061,10 @@ class Dashboard final : public QMainWindow
     void buttons()
     {
         const bool idle=worker_.state()==QProcess::NotRunning;
+        const auto state=status_->text();
+        const QString tone=state.contains("失败") || state.contains("错误") ? "color:#ffa0a1;background:#442337" :
+            state.contains("暂停") || state.contains("缺帧") || state.contains("中止") ? "color:#ffcb83;background:#3e3223" : "";
+        if (status_->styleSheet()!=tone) status_->setStyleSheet(tone);
         datasetButton_->setEnabled(idle);
         storage_->setEnabled(idle);
         useRecording_->setEnabled(idle && !current_.isEmpty() && QFileInfo::exists(fileIn(current_,"capture.drive")));
@@ -1385,9 +1386,12 @@ class Dashboard final : public QMainWindow
             if (indices[3]!=lastFrames_[3] || indices[3]<0) renderImage(pose_,trajectoryImage(poses_,indices[3]));
         }
         lastFrames_=indices;
+        for (unsigned i=0;i<indices.size();++i)
+            badges_[i]->setText(indices[i]<0 ? "—" : "#"+QString::number(indices[i]+1));
         const auto alignment=matching ? QString("快照匹配 %1 / 4 路 · ").arg(matched) : QString{};
-        sensorStatus_->setText(alignment+(live ? "发布预览  " : captureSource_ ? "录制预览  " : "数据集预览  ")+frameNames.join("   ·   ")
-                               +"     |     "+radarLegend_+(sceneRates_.isEmpty() ? "" : '\n'+sceneRates_));
+        sensorStatus_->setText(alignment+(live ? "发布预览" : captureSource_ ? "录制预览" : "数据集预览")
+                               +"\n"+radarLegend_+(sceneRates_.isEmpty() ? "" : '\n'+sceneRates_));
+        sensorStatus_->setToolTip(frameNames.join('\n'));
     }
 
     void updateView()
@@ -1412,20 +1416,26 @@ class Dashboard final : public QMainWindow
         const bool align=alignSource_->isChecked() && docks_[0]->isVisible();
         if (docks_[1]->isVisible() || align)
         {
-            const auto clock=activeReplay() ? clockPosition_ :
-                current_.isEmpty() ? ReplayPosition{} : replayPosition(current_);
+            if (!activeReplay() && archiveClockPath_!=current_)
+            {
+                archiveClockPath_=current_;
+                archiveClock_=current_.isEmpty() ? ReplayPosition{} : replayPosition(current_);
+            }
+            const auto clock=activeReplay() ? clockPosition_ : archiveClock_;
             subscriber_->refresh(current_,active,clock.start,clock.period);
             if (!active && previewTime_) subscriber_->seekTime(*previewTime_);
         }
-        if (docks_[0]->isVisible() && (align || now>=nextPublisher_))
+        if (docks_[0]->isVisible() && ((align && active) || now>=nextPublisher_))
         {
             visualize();
             nextPublisher_=now+240000000;
         }
-        if (docks_[2]->isVisible() && now>=nextMonitor_)
+        if (docks_[2]->isVisible() && (now>=nextMonitor_ || lastMonitor_!=current_ || liveMonitor_!=active))
         {
             static_cast<console::TelemetryPanel*>(monitorTabs_->currentWidget())->refresh(current_,active);
-            nextMonitor_=now+400000000;
+            lastMonitor_=current_;
+            liveMonitor_=active;
+            nextMonitor_=active ? now+400000000 : std::numeric_limits<uint64_t>::max();
         }
         if (docks_[3]->isVisible())
         {
@@ -1537,7 +1547,7 @@ class Dashboard final : public QMainWindow
     {
         if (rows.isEmpty()) { chart_->clear(); return; }
         const auto names = QStringList{"pipe","uds","shm","iceoryx"};
-        const QColor colors[] = {"#0c7291","#238357","#c17235","#39479c"};
+        const QColor colors[] = {"#59d1ef","#69dfbb","#ffc37e","#a49bff"};
         double limit = 0; int reps = 1;
         for (const auto row : rows)
         {
@@ -1546,10 +1556,10 @@ class Dashboard final : public QMainWindow
             reps=std::max(reps,o["repeat"].toInt());
         }
         QImage bitmap(std::max(650,chart_->width()),215,QImage::Format_RGB32);
-        bitmap.fill(Qt::white);
+        bitmap.fill(QColor("#09121e"));
         QPainter painter(&bitmap);
         painter.setRenderHint(QPainter::Antialiasing);
-        painter.setPen(QColor("#1f3f53"));
+        painter.setPen(QColor("#abcee6"));
         painter.drawText(25,22,"P95 · ms / 重复实验");
         painter.drawLine(95,174,bitmap.width()-25,174);
         for (qsizetype i=0;i<names.size();++i)
@@ -1582,6 +1592,7 @@ class Dashboard final : public QMainWindow
     QVector<drive::Vehicle> poses_;
     Frames lastFrames_=NO_FRAMES;
     std::array<QSize,4> lastPanelSizes_{};
+    std::array<QLabel*,4> badges_{};
     console::TraceIndex traces_;
     QProcess worker_;
     QTimer tick_;
@@ -1589,11 +1600,14 @@ class Dashboard final : public QMainWindow
     struct Seek { int position; bool paused; };
     std::optional<Seek> pendingSeek_;
     std::optional<uint64_t> previewTime_;
-    ReplayPosition clockPosition_;
+    ReplayPosition clockPosition_,archiveClock_;
+    QString archiveClockPath_;
     int seekStartMs_=0;
     uint64_t firstUtc_=0,endUtc_=0,nextPublisher_=0,nextMonitor_=0,commandId_=0;
     std::array<QDockWidget*,5> docks_{};
     QMenu* viewMenu_;
+    QString lastMonitor_;
+    bool liveMonitor_=false;
     QCheckBox *record_,*repeating_,*alignSource_;
     QComboBox* speed_;
     QLabel *status_,*source_,*camera_,*lidar_,*radar_,*radarTitle_,*pose_,*frameLabel_,*sensorStatus_,*chart_;
@@ -1627,7 +1641,7 @@ int showWindow(QWidget& window)
 int openTrace()
 {
     const auto path = argument("--trace");
-    const auto stream = argument("--stream");
+    auto stream = argument("--stream");
     const auto seq = argument("--seq");
     bool valid = false;
     const auto number = seq.toULongLong(&valid);
@@ -1638,12 +1652,16 @@ int openTrace()
     }
     console::TraceIndex index;
     index.refresh(path);
+    // A single-frame export usually spans several derived topics. Start at its raw input.
+    if (stream.isEmpty() && QFileInfo(path).isFile())
+        for (const auto& entry:index.fanout())
+            if (entry.publish.stream=="lidar" && (seq.isEmpty() || entry.publish.sequence==number))
+                stream="lidar";
     for (const auto& sample : index.fanout())
     {
         if (!stream.isEmpty() && sample.publish.stream != stream) continue;
         if (!seq.isEmpty() && sample.publish.sequence != number) continue;
         QDialog window;
-        window.setStyleSheet(WINDOW_STYLE);
         console::setupChunkTimeline(&window, sample);
         return showWindow(window);
     }
@@ -1654,7 +1672,9 @@ int openTrace()
 
 int main(int argc,char** argv)
 {
+    QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
     QApplication application(argc,argv);
+    console::applyTheme(application);
     if (application.arguments().contains("--trace")) return openTrace();
     Dashboard workbench;
     return showWindow(workbench);

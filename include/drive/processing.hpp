@@ -16,7 +16,7 @@ struct Processed
     uint64_t inferenceNs = 0;
 };
 
-constexpr uint32_t VISION_FORMAT = 0x31534956;
+constexpr uint32_t VISION_FORMAT = 0x32534956;
 constexpr uint32_t CLOUD_FORMAT = 0x33484344;
 constexpr size_t MAX_BOXES = 72;
 

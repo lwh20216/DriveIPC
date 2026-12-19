@@ -21,7 +21,7 @@ bool parse(const QByteArray& line, TraceEvent& event)
     if (fields.size() < 10 || fields[3].isEmpty() || fields[4].isEmpty()) return false;
     event.type = QString::fromUtf8(fields[0]);
     if (event.type != "publish" && event.type != "take" && event.type != "release" && event.type != "loan"
-        && event.type != "publish_done" && event.type != "loan_failed" && event.type != "recovered")
+        && event.type != "loan_wait_ns" && event.type != "publish_done" && event.type != "loan_failed" && event.type != "recovered")
         return false;
     if (fields.size()>=13) event.crc=QString::fromUtf8(fields[12]);
     event.node = QString::fromUtf8(fields[3]);
@@ -67,6 +67,7 @@ bool TraceIndex::File::update(const QString& path)
     if (!input.seek(start)) return replaced;
     const QByteArray bytes = input.read(end - start);
     if (bytes.size() != end - start) return replaced;
+    skippedRows |= skipped;
     device = info.st_dev;
     inode = info.st_ino;
     modifiedNs = modified;
@@ -79,11 +80,26 @@ bool TraceIndex::File::update(const QString& path)
         if (newline < 0) break;
         TraceEvent event;
         if (start + begin >= first && parse(bytes.mid(begin, newline - begin), event))
+        {
+            if (event.type=="publish") ++counts[event.stream];
             rows.append({start + begin, std::move(event)});
+        }
         begin = newline + 1;
         next = start + begin;
     }
     return true;
+}
+
+QString TraceIndex::published(const QString& stream) const
+{
+    quint64 total=0;
+    bool partial=false;
+    for (const auto& file:files_)
+    {
+        total+=file.counts.value(stream);
+        partial|=file.skippedRows;
+    }
+    return (partial ? "≥" : "")+QString::number(total);
 }
 
 void TraceIndex::select(const QString& directory)

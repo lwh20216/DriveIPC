@@ -92,7 +92,8 @@ iox::capro::ServiceDescription topic(const std::string& session, Kind stream);
 class Loan
 {
   public:
-    Loan(iox::popo::UntypedPublisher& publisher, uint32_t bytes);
+    Loan(iox::popo::UntypedPublisher& publisher, uint32_t bytes, uint64_t timeoutNs=0);
+    uint64_t waitNs() const { return waitNs_; }
     ~Loan();
     Loan(const Loan&) = delete;
     Loan& operator=(const Loan&) = delete;
@@ -101,6 +102,7 @@ class Loan
   private:
     iox::popo::UntypedPublisher& publisher_;
     Header* data_ = nullptr;
+    uint64_t waitNs_ = 0;
 };
 
 class Received

@@ -35,6 +35,7 @@ class TraceIndex
     bool refresh(const QString& path);
     const QList<TraceEvent>& events() const { return events_; }
     const QList<ChunkTrace>& fanout();
+    QString published(const QString& stream) const;
 
   private:
     struct File
@@ -43,6 +44,8 @@ class TraceIndex
         qint64 size = 0, modifiedNs = 0, next = 0;
         struct Row { qint64 begin; TraceEvent event; };
         QList<Row> rows;
+        QMap<QString,quint64> counts;
+        bool skippedRows=false;
         bool update(const QString& path);
     };
     void select(const QString& directory);

@@ -2,7 +2,13 @@
 #include "run_storage.hpp"
 #include "bev_view.hpp"
 #include <QPushButton>
-#include <QTimer>
+#include <QMouseEvent>
+#include <QWheelEvent>
+#include <QBuffer>
+#include <QTabWidget>
+#include <QSpinBox>
+#include "theme.hpp"
+#include "telemetry_table.hpp"
 #include <QApplication>
 #include <QComboBox>
 #include <QCheckBox>
@@ -59,6 +65,8 @@ void exerciseStorage(const QTemporaryDir& dir)
 void exerciseBev(const QTemporaryDir& dir)
 {
     console::SubscriberPanel panel;
+    auto* status=panel.findChild<QLabel*>("sceneStatus");
+    check(status && status->text().contains("等待"),"empty scene has no PID or stream count");
     auto* key=panel.findChild<QLabel*>("bevLegend");
     auto* timing=panel.findChild<QLabel*>("bevTiming");
     const auto path=dir.filePath("scene.json");
@@ -71,6 +79,7 @@ void exerciseBev(const QTemporaryDir& dir)
                   "ego":[0,0,0],"radar_us":2990000,"radar_pose":[-1,0,0],"objects":[]}}})";
     write(path,valid);
     panel.refresh(dir.path(),true,1000000,2000000);
+    check(status->text().contains("5 / 6"),"missing decision is not an observed stream");
     check(panel.sourceStamp(0)==1000100 && panel.sourceStamp(1)==1000000 && panel.sourceStamp(2)==2990000,"loop time maps to original camera");
     check(key && timing && key->text().contains("红点") && timing->text().contains("-10.0 ms"),
           "compensated radar is eligible for the overlay");
@@ -85,18 +94,153 @@ void exerciseBev(const QTemporaryDir& dir)
     auto* expand=panel.findChild<QPushButton*>("bevExpand");
     check(expand,"BEV full screen button");
     auto* canvas=panel.findChild<QWidget*>("bevCanvas");
-    bool expanded=false;
-    QTimer::singleShot(0,[&] {
-        if (auto* dialog=qobject_cast<QDialog*>(QApplication::activeModalWidget()))
-        {
-            expanded=canvas && canvas->window()==dialog;
-            dialog->reject();
-        }
-    });
+    auto* original=canvas->parentWidget();
     expand->click();
-    check(expanded && panel.isAncestorOf(canvas),"return BEV canvas from full screen");
+    QApplication::processEvents();
+    auto* dialog=panel.findChild<QDialog*>();
+    check(dialog && dialog->isVisible() && !dialog->isModal() && canvas->parentWidget()==original,
+          "independent nonmodal BEV, original canvas stays docked");
+    auto* range=panel.findChild<QComboBox*>("bevRange");
+    auto* expandedRange=dialog->findChild<QComboBox*>("expandedRange");
+    check(range && expandedRange,"expanded BEV range combo exists");
+    QPushButton* mainBtn=nullptr;
+    QPushButton* expBtn=nullptr;
+    for (auto* b:panel.findChildren<QPushButton*>())
+        if (b->text()=="聚类框" && !dialog->isAncestorOf(b)) { mainBtn=b; break; }
+    for (auto* b:dialog->findChildren<QPushButton*>())
+        if (b->text()=="聚类框") { expBtn=b; break; }
+    check(mainBtn && expBtn,"layer toggle buttons exist in main and expanded views");
+    const bool wasChecked=mainBtn->isChecked();
+    expBtn->click();
+    check(mainBtn->isChecked()==!wasChecked && expBtn->isChecked()==!wasChecked,"expanded layer toggle syncs main panel");
+    expandedRange->setCurrentIndex(2);
+    check(range->currentIndex()==2,"expanded range syncs main panel");
+    check(!dialog->grab().isNull(),"render expanded BEV with 100m range");
+    expBtn->click();
+    expandedRange->setCurrentIndex(1);
+    dialog->reject();
+    auto* bev=static_cast<console::BevView*>(canvas);
+    const auto before=bev->projection();
+    const QPointF cursor(58,85);
+    const auto anchor=before.inverted().map(cursor);
+    QWheelEvent wheel(cursor,cursor,{},QPoint(0,120),Qt::NoButton,Qt::NoModifier,Qt::NoScrollPhase,false);
+    QApplication::sendEvent(bev,&wheel);
+    check(bev->projection()!=before && QLineF(bev->projection().map(anchor),cursor).length()<.001,"cursor zoom");
+    const auto mouse=[&](QEvent::Type event,QPointF pos){
+        QMouseEvent move(event,pos,pos,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+        QApplication::sendEvent(bev,&move);
+    };
+    mouse(QEvent::MouseButtonPress,cursor);
+    mouse(QEvent::MouseMove,cursor+QPointF(17,5));
+    mouse(QEvent::MouseButtonRelease,cursor);
+    check(QLineF(bev->projection().map(anchor),cursor+QPointF(17,5)).length()<.001,"drag pan");
+    mouse(QEvent::MouseButtonDblClick,cursor);
+    check(bev->projection()==before,"double click reset");
+    range->setCurrentIndex(0);
+    check(bev->projection()!=before,"range change");
+    check(!bev->grab().isNull(),"render 30m BEV");
+
+    QImage color(32,24,QImage::Format_RGB32);
+    color.fill(QColor("#e61b49"));
+    QByteArray bytes;
+    QBuffer buffer(&bytes);
+    check(buffer.open(QIODevice::WriteOnly) && color.save(&buffer,"JPEG"),"encode fixture");
+    const auto refreshPreview=[&](QByteArray preview) {
+        auto frame=QByteArray(valid).replace("\"vision\":{","\"vision\":{\"thumbnail\":"+preview+",");
+        write(path,frame);
+        panel.refresh(dir.path(),true);
+        const auto image=panel.findChild<QWidget*>("visionCanvas")->grab().toImage();
+        return image.pixelColor(image.rect().center());
+    };
+    const auto pixel=refreshPreview("{\"w\":32,\"h\":24,\"jpeg_b64\":\""+bytes.toBase64()+"\"}");
+    check(pixel.red()>200 && pixel.green()<60,"decode RGB JPEG preview");
+    const auto gray=refreshPreview(R"({"w":2,"h":1,"gray_hex":"9090"})");
+    check(gray.red()==144 && gray.green()==144,"legacy gray preview");
+    check(refreshPreview(R"({"w":2,"h":1,"jpeg_b64":"!"})")!=gray,"invalid preview clears previous frame");
+    auto streams=console::object(valid)["streams"].toObject();
+    auto tracks=streams["tracks"].toObject();
+    tracks["camera_fov"]=QJsonArray{.4,0,.7,-.7};
+    tracks["objects"]=QJsonArray{QJsonObject{{"x",3},{"y",4},{"yaw",.25},{"id",19},{"l",4},{"w",2},
+        {"flags",4},{"class","car"},{"detection_index",0}}};
+    streams["tracks"]=tracks;
+    auto vision=streams["vision"].toObject();
+    vision["image_w"]=32;
+    vision["image_h"]=24;
+    vision["thumbnail"]=QJsonObject{{"w",32},{"h",24},{"jpeg_b64",QString::fromLatin1(bytes.toBase64())}};
+    vision["detections"]=QJsonArray{QJsonObject{{"class","car"},{"left",4},{"top",3},{"right",16},{"bottom",17},{"score",.91}}};
+    auto update=[&]{
+        streams["vision"]=vision;
+        write(path,QJsonDocument(QJsonObject{{"streams",streams}}).toJson());
+        panel.refresh(dir.path(),true);
+    };
+    update();
+    auto* preview=panel.findChild<QWidget*>("visionCanvas");
+    check(bev->hasFov() && preview->toolTip().contains("#19 5.0m"),"distance and calibrated field require match");
+    vision["utc_us"]=3000500;
+    update();
+    check(!bev->hasFov() && !preview->toolTip().contains("#19"),"no association on expired camera sample");
     panel.showRaw();
     check(!panel.grab().isNull(),"render snapshot");
+}
+
+void exerciseTelemetry()
+{
+    QTemporaryDir dir;
+    check(dir.isValid(),"telemetry run");
+    const auto ports=dir.filePath("ports.tsv");
+    const QByteArray header="direction\tindex_or_id\truntime\tinstance\tstream\n";
+    const QByteArray port="PUB\t17\tdrv-pub-lidar-1\ttest\tlidar\n";
+    write(ports,header+port);
+    console::RawTelemetry raw({{"ports","ports.tsv"}});
+    raw.refresh(dir.path(),true);
+    auto* model=raw.findChild<QTableView*>("rawTelemetryTable")->model();
+    int resets=0;
+    QObject::connect(model,&QAbstractItemModel::modelReset,&raw,[&]{++resets;});
+    raw.refresh(dir.path(),true);
+    check(resets==0,"unchanged table is cached");
+    QSaveFile changed(ports);
+    check(changed.open(QIODevice::WriteOnly) && changed.write(header+QByteArray(port).replace("17","18"))>0 &&
+          changed.commit(),"atomic replacement");
+    raw.refresh(dir.path(),true);
+    check(model->index(0,1).data().toString()=="18","same-size raw TSV refresh");
+    write(ports,"SUB\t21\tdrv-cloud-2\ttest\tlidar\nSUB\t22\tdrv-monitor-3\ttest\tlidar\n",QIODevice::Append);
+    write(dir.filePath("playback.tsv"),"0\t0\t1000\t1\t1\t1\t2\t1\t1\n");
+    QByteArray log;
+    for (int i=1;i<=67;++i)
+    {
+        const auto seq=QByteArray::number(i);
+        log+="publish\t100\t1\tpub-lidar\tlidar\t"+seq+"\t32\t0\t2\t64\n";
+        log+="take\t110\t2\tcloud\tlidar\t"+seq+"\t32\t0\t2\t64\n";
+        log+="take\t120\t3\tmonitor\tlidar\t"+seq+"\t32\t0\t2\t64\n";
+    }
+    write(dir.filePath("trace-batch.tsv"),log);
+    console::TraceIndex index;
+    console::TelemetryPanel topology(console::TelemetryPanel::Page::Topology,index);
+    topology.resize(650,830);
+    topology.refresh(dir.path(),true);
+    topology.show();
+    QApplication::processEvents();
+    auto* table=topology.findChild<QTableWidget*>("routeTable");
+    check(table && table->rowCount()==1 && table->item(0,2)->text()=="67" && table->item(0,4)->text()=="67",
+          "paused rate window and total");
+    auto* graph=topology.findChild<QWidget*>("routeGraph");
+    check(graph && !graph->grab().isNull(),"draw observed DAG");
+    const QPointF point(20+(graph->width()-40)*.375,graph->height()*.202);
+    QMouseEvent click(QEvent::MouseButtonPress,point,point,Qt::LeftButton,Qt::LeftButton,Qt::NoModifier);
+    QApplication::sendEvent(graph,&click);
+    check(topology.findChild<QLabel*>("routeDetails")->text().contains("cloud #21") && table->currentRow()==0,
+          "graph click selects a port and topic row");
+    console::TelemetryPanel memory(console::TelemetryPanel::Page::Memory,index);
+    memory.refresh(dir.path(),true);
+    auto* page=memory.findChild<QSpinBox*>("chunkPage");
+    auto* chunks=memory.findChild<QTableWidget*>("chunkTable");
+    check(page && page->maximum()==2 && chunks->rowCount()==64,"page past twelve records");
+    page->setValue(2);
+    check(chunks->rowCount()==3,"reach last matching sample");
+    check(graph->minimumWidth()<=320,"compact route graph min width");
+    topology.resize(360,700);
+    memory.resize(360,700);
+    check(!topology.grab().isNull() && !memory.grab().isNull(),"narrow monitoring panel render");
 }
 
 void exercise(const QTemporaryDir& dir)
@@ -138,7 +282,7 @@ void exercise(const QTemporaryDir& dir)
     table->cellActivated(0, 0);
     auto* view = panel.findChild<QDialog*>("chunkDetails");
     auto* timeline = panel.findChild<QTableWidget*>("chunkEvents");
-    check(view && timeline && timeline->rowCount() == 7 && timeline->item(0,0)->text() == "-1.000"
+    check(view && view->findChild<QWidget*>("chunkGantt") && timeline && timeline->rowCount() == 7 && timeline->item(0,0)->text() == "-1.000"
           && timeline->item(2,1)->text() == "take" && timeline->item(3,1)->text() == "publish_done"
           && timeline->item(6,4)->text().contains("4.000"), "chronological snapshot with relative times");
 
@@ -168,12 +312,14 @@ void exercise(const QTemporaryDir& dir)
 int main(int argc, char** argv)
 {
     QApplication app(argc, argv);
+    console::applyTheme(app);
     try
     {
         QTemporaryDir dir;
         check(dir.isValid(), "temporary directory");
         exercise(dir);
         exerciseStorage(dir);
+        exerciseTelemetry();
         exerciseBev(dir);
         check(argc == 2, "missing sample trace");
         console::TraceIndex archive;
