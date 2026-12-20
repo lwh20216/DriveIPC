@@ -141,6 +141,7 @@ bool TraceIndex::refresh(const QString& path)
     events_.clear();
     for (const auto& file : std::as_const(files_))
         for (const auto& row : file.rows) events_.append(row.event);
+    ++revision_;
     changed_ = false;
     needMatches_ = true;
     return true;

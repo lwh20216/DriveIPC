@@ -1,5 +1,5 @@
 #pragma once
-#include <QWidget>
+#include "canvas.hpp"
 #include <QMap>
 #include <QSet>
 #include <functional>
@@ -15,14 +15,14 @@ struct Route
     int packets=0;
 };
 
-class RouteView final : public QWidget
+class RouteView final : public Canvas
 {
   public:
     explicit RouteView(QWidget* parent=nullptr);
     void setRoutes(const QMap<QString,Route>& routes,const QString& focus);
     std::function<void(QString)> selected;
   protected:
-    void paintEvent(QPaintEvent*) override;
+    void draw(QPainter&) override;
     void mousePressEvent(QMouseEvent*) override;
   private:
     QMap<QString,Route> routes_;

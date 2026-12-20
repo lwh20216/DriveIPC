@@ -1,21 +1,21 @@
 #pragma once
 
 #include <QJsonObject>
-#include <QWidget>
+#include "canvas.hpp"
 #include <QPolygonF>
 #include <array>
 
 namespace console
 {
 // Only bounded, already released observations enter this widget.
-class BevView final : public QWidget
+class BevView final : public Canvas
 {
   public:
     enum Layer { Points, Clusters, Targets, Velocity, Radar, History, Fov, LayerCount };
     explicit BevView(QWidget* parent=nullptr);
     void showFrame(const QJsonObject& streams,bool radarOnly=false);
-    void setLayer(Layer layer,bool visible) { layers_[layer]=visible; update(); }
-    void setIntensity(bool enabled) { intensity_=enabled; update(); }
+    void setLayer(Layer layer,bool visible) { layers_[layer]=visible; invalidate(); }
+    void setIntensity(bool enabled) { intensity_=enabled; invalidate(); }
     void resetView(int range=0);
     bool radarAligned() const { return aligned_; }
     bool hasFov() const { return !fov_.isEmpty(); }
@@ -23,7 +23,7 @@ class BevView final : public QWidget
     QTransform projection() const;
 
   protected:
-    void paintEvent(QPaintEvent*) override;
+    void draw(QPainter&) override;
     void wheelEvent(QWheelEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;

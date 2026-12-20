@@ -51,10 +51,9 @@ void points(const QJsonObject& frame,Visit visit)
 }
 }
 
-BevView::BevView(QWidget* parent) : QWidget(parent)
+BevView::BevView(QWidget* parent) : Canvas(parent)
 {
     setMinimumSize(220,130);
-    setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
     setCursor(Qt::OpenHandCursor);
     setToolTip("滚轮定点缩放 · 拖动平移 · 双击复位\n车体 X 向前、Y 向左，原点符号不按车身尺寸绘制\n框为聚类主轴，箭头为跟踪估速 × 1 秒");
 }
@@ -64,7 +63,7 @@ void BevView::resetView(int range)
     if (range>0) range_=range;
     zoom_=1;
     pan_={};
-    update();
+    invalidate();
 }
 
 QTransform BevView::projection() const
@@ -79,7 +78,7 @@ void BevView::wheelEvent(QWheelEvent* e)
     const auto anchor=projection().inverted().map(e->position());
     zoom_=std::clamp(zoom_*std::pow(1.18,e->angleDelta().y()/120.),.35,16.);
     pan_+=e->position()-projection().map(anchor);
-    update();
+    invalidate();
     e->accept();
 }
 void BevView::mousePressEvent(QMouseEvent* e)
@@ -94,7 +93,7 @@ void BevView::mouseMoveEvent(QMouseEvent* e)
     if (!dragging_) return;
     pan_+=e->position()-last_;
     last_=e->position();
-    update();
+    invalidate();
 }
 void BevView::mouseReleaseEvent(QMouseEvent* e)
 {
@@ -168,7 +167,7 @@ void BevView::showFrame(const QJsonObject& streams,bool radarOnly)
                 if (id<=0) continue;
                 b.flags=o["flags"].toInt();
                 b.warning=risk==id;
-                b.label=QString("#%1 %2 %3m").arg(id).arg(b.flags&drive::TRACK_CAMERA ? o["class"].toString() : "簇")
+                b.label=(b.warning ? "模拟提示 " : "")+QString("#%1 %2 %3m").arg(id).arg(b.flags&drive::TRACK_CAMERA ? o["class"].toString() : "簇")
                     .arg(std::hypot(b.center.x(),b.center.y()),0,'f',1);
                 if (o["vx_mps"].isDouble() && o["vy_mps"].isDouble())
                 {
@@ -188,19 +187,17 @@ void BevView::showFrame(const QJsonObject& streams,bool radarOnly)
             radar_<<rotate(sensor[0].toDouble()-ego[0].toDouble()+delta.x(),
                            sensor[1].toDouble()-ego[1].toDouble()+delta.y(),-yaw);
         });
-    update();
+    invalidate();
 }
 
-void BevView::paintEvent(QPaintEvent*)
+void BevView::draw(QPainter& p)
 {
     QElapsedTimer clock;
     clock.start();
-    QPainter p(this);
-    p.fillRect(rect(),QColor("#09121e"));
     p.setRenderHint(QPainter::Antialiasing);
     if (!available_)
     {
-        p.setPen(QColor("#91acc6"));
+        p.setPen(Palette::muted);
         p.drawText(rect(),Qt::AlignCenter,radarOnly_ ? "等待雷达强度数据" : "等待点云帧");
         lastPaintNs_=clock.nsecsElapsed();
         return;
@@ -216,45 +213,48 @@ void BevView::paintEvent(QPaintEvent*)
     p.setClipRect(area);
     const double step=scale<2 ? 20 : scale<9 ? 10 : scale<23 ? 5 : 1;
     const double grid=step*scale;
-    p.setPen(QColor("#192b3e"));
+    p.setPen(Palette::grid);
     for (double x=std::fmod(origin.x(),grid);x<width();x+=grid) p.drawLine(QPointF(x,0),QPointF(x,height()));
     for (double y=std::fmod(origin.y(),grid);y<height();y+=grid) p.drawLine(QPointF(0,y),QPointF(width(),y));
     if (layers_[Fov] && !fov_.empty())
     {
-        p.setPen(QPen(QColor("#366e86"),1,Qt::DashLine));
-        p.setBrush(QColor(43,160,196,22));
+        p.setPen(QPen(Palette::camera,1,Qt::DashLine));
+        p.setBrush(Palette::fov);
         p.drawPolygon(project.map(fov_));
         p.setBrush(Qt::NoBrush);
     }
     const auto rings=radarOnly_ ? QList<int>{10,20,40,60} : QList<int>{10,20,40,60,80,100};
     for (int r:rings)
     {
-        p.setPen(QColor("#304458"));
+        p.setPen(Palette::grid);
         p.drawEllipse(origin,r*scale,r*scale);
-        p.setPen(QColor("#89a5be"));
+        p.setPen(Palette::muted);
         p.drawText(origin+QPointF(3,-r*scale+12),QString::number(r)+" m");
     }
-    const QColor colors[]{"#5875ac","#528fcf","#2ac4db","#48e4ad","#c6e886","#ffb867"};
+    const auto& colors=Palette::points;
     const auto& bands=intensity_ ? reflectivity_ : elevation_;
+    // Rasterize the dense samples separately from antialiased outlines and labels.
+    p.setRenderHint(QPainter::Antialiasing,false);
     if (layers_[Points])
         for (int i=0;i<6;++i)
         {
-            p.setPen(QPen(colors[i],std::clamp(scale*.38,1.8,4.),Qt::SolidLine,Qt::RoundCap));
+            p.setPen(QPen(colors[i],std::clamp(qRound(scale*.38),2,4)));
             p.drawPoints(project.map(bands[i]));
         }
     if (layers_[Radar] || radarOnly_)
     {
-        p.setPen(QPen(QColor(255,104,131,radarOnly_ ? 235 : 155),radarOnly_ ? 3.6 : 2.4,Qt::SolidLine,Qt::RoundCap));
+        p.setPen(QPen(Palette::radar,radarOnly_ ? 4 : 2));
         p.drawPoints(project.map(radar_));
     }
+    p.setRenderHint(QPainter::Antialiasing);
     if (layers_[History])
     {
-        p.setPen(QPen(QColor("#6aeee0"),2.4,Qt::SolidLine,Qt::RoundCap));
+        p.setPen(QPen(Palette::track,2.4,Qt::SolidLine,Qt::RoundCap));
         p.drawPolyline(project.map(history_));
     }
     if (layers_[Clusters])
     {
-        p.setPen(QPen(QColor("#9caec4"),1,Qt::DashLine));
+        p.setPen(QPen(Palette::cluster,1,Qt::DashLine));
         for (const auto& b:clusters_) p.drawPolygon(project.map(b.outline));
     }
     QList<QRectF> occupied{QRectF(origin-QPointF(12,14),QSizeF(24,28))};
@@ -263,8 +263,8 @@ void BevView::paintEvent(QPaintEvent*)
         for (const auto& b:targets_)
         {
             const bool camera=b.flags&drive::TRACK_CAMERA, radar=b.flags&drive::TRACK_RADAR;
-            const QColor color(b.warning ? "#ff785f" : camera ? (radar ? "#55efba" : "#64d9ff") :
-                               radar ? "#c0a0ff" : "#879ab2");
+            const QColor color(b.warning ? Palette::warning : camera ? (radar ? Palette::track : Palette::camera) :
+                               radar ? Palette::fused : Palette::cluster);
             const auto c=project.map(b.center);
             if (b.warning)
             {
@@ -291,7 +291,7 @@ void BevView::paintEvent(QPaintEvent*)
                 const auto c=project.map(b.center);
                 if (!area.contains(c) || priority!=(b.warning ? 2 : (b.flags&drive::TRACK_CAMERA ? 1 : 0))) continue;
                 if (!priority && (occupied.size()>=4 || !(b.flags&drive::TRACK_CONFIRMED))) continue;
-                const auto label=(b.warning ? "模拟提示 " : "")+b.label;
+                const auto& label=b.label;
                 const double w=p.fontMetrics().horizontalAdvance(label)+12;
                 for (const double dy:{-27.,10.,-48.,31.})
                 {
@@ -299,22 +299,23 @@ void BevView::paintEvent(QPaintEvent*)
                     if (!area.contains(tag) || std::any_of(occupied.cbegin(),occupied.cend(),
                         [&](QRectF other){return other.intersects(tag);})) continue;
                     occupied.append(tag);
-                    p.setPen(QColor(b.warning ? "#ff9678" : priority ? (b.flags&drive::TRACK_RADAR ? "#55efba" : "#64d9ff") : "#c0cfe0"));
+                    p.setPen(b.warning ? Palette::warning : !priority ? Palette::cluster :
+                             b.flags&drive::TRACK_RADAR ? Palette::track : Palette::camera);
                     p.drawLine(c,QPointF(tag.center().x(),dy<0 ? tag.bottom() : tag.top()));
-                    p.setBrush(QColor("#101e30"));
+                    p.setBrush(Palette::paper);
                     p.drawRoundedRect(tag,3,3);
                     p.drawText(tag,Qt::AlignCenter,label);
                     break;
                 }
             }
     }
-    p.setPen(QPen(QColor("#cefdfb"),1.3));
-    p.setBrush(QColor("#0ca49f"));
+    p.setPen(QPen(Palette::paper,1.3));
+    p.setBrush(Palette::track);
     p.drawPolygon(QPolygonF{origin+QPointF(0,-11),origin+QPointF(7,-4),origin+QPointF(7,9),
                            origin+QPointF(-7,9),origin+QPointF(-7,-4)});
     p.drawLine(origin+QPointF(-5,0),origin+QPointF(5,0));
     p.restore();
-    p.setPen(QColor("#adc4db"));
+    p.setPen(Palette::text);
     p.drawText(9,14,radarOnly_ ? "NAVTECH   /   强度峰" : "BEV     ↑ X 前     ← Y 左");
     p.drawText(rect().adjusted(0,1,-9,0),Qt::AlignRight|Qt::AlignTop,QString("网格 %1 m").arg(step));
     if (radarOnly_)
@@ -335,11 +336,10 @@ void BevView::paintEvent(QPaintEvent*)
         }
         if (width()>440)
         {
-            p.setPen(QColor("#849bb2"));
+            p.setPen(Palette::muted);
             p.drawText(rect().adjusted(0,0,-9,-3),Qt::AlignBottom|Qt::AlignRight,"滚轮缩放 · 拖动 · 双击复位");
         }
     }
-    p.end();
     lastPaintNs_=clock.nsecsElapsed();
 }
 }

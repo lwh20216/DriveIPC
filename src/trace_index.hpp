@@ -33,6 +33,7 @@ class TraceIndex
     TraceEvent publication(const QString& directory, const QString& stream);
     // Read a run directory or one exported TSV with events from multiple processes.
     bool refresh(const QString& path);
+    quint64 revision() const { return revision_; }
     const QList<TraceEvent>& events() const { return events_; }
     const QList<ChunkTrace>& fanout();
     QString published(const QString& stream) const;
@@ -53,6 +54,7 @@ class TraceIndex
     QMap<QString, File> files_;
     QList<TraceEvent> events_;
     QList<ChunkTrace> matches_;
+    quint64 revision_ = 0;
     bool changed_ = false, needMatches_ = false;
 };
 } // namespace console

@@ -16,7 +16,7 @@ class Trends final : public QWidget
 {
   public:
     explicit Trends(QWidget* parent=nullptr);
-    void refresh(const QString& folder,const QList<TraceEvent>& events);
+    void refresh(const QList<QStringList>& samples,const QList<TraceEvent>& events);
   private:
     void paintEvent(QPaintEvent*) override;
     QPolygonF cpu_,shm_,latency_;

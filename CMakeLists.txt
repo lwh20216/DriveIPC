@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.16)
-project(DriveIPC VERSION 3.3.0 LANGUAGES CXX)
+project(DriveIPC VERSION 3.3.1 LANGUAGES CXX)
 
 option(DRIVE_QT "Build the optional Qt engineering console" OFF)
 option(DRIVE_VISION "Enable NanoDet CPU inference via ONNX Runtime" ON)

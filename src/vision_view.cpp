@@ -2,7 +2,7 @@
 #include <QBuffer>
 #include <QImageReader>
 #include <QJsonArray>
-#include <QPainter>
+#include <QPainterPath>
 #include <cmath>
 
 namespace console
@@ -32,18 +32,19 @@ QImage decode(const QJsonObject& thumb)
 }
 }
 
-VisionView::VisionView(QWidget* parent) : QWidget(parent)
+VisionView::VisionView(QWidget* parent) : Canvas(parent)
 {
     setObjectName("visionCanvas");
     setMinimumSize(145,105);
-    setSizePolicy(QSizePolicy::Expanding,QSizePolicy::Expanding);
 }
 void VisionView::showFrame(const QJsonObject& vision,const QJsonObject& tracks)
 {
-    image_=decode(vision["thumbnail"].toObject());
+    const auto thumb=vision["thumbnail"].toObject();
+    if (thumb!=thumbnail_) image_=decode(thumb);
+    thumbnail_=thumb;
     boxes_.clear();
     setToolTip({});
-    update();
+    invalidate();
     const double w=vision["image_w"].toDouble(),h=vision["image_h"].toDouble();
     if (image_.isNull() || w<=0 || h<=0) return;
     QMap<int,QString> distances;
@@ -70,20 +71,26 @@ void VisionView::showFrame(const QJsonObject& vision,const QJsonObject& tracks)
     }
     setToolTip(labels.join('\n'));
 }
-void VisionView::paintEvent(QPaintEvent*)
+void VisionView::draw(QPainter& p)
 {
-    QPainter p(this);
-    p.fillRect(rect(),QColor("#09121e"));
-    p.setRenderHints(QPainter::Antialiasing|QPainter::SmoothPixmapTransform);
+    p.setRenderHints(QPainter::Antialiasing);
     if (image_.isNull())
     {
-        p.setPen(QColor("#819bb5"));
-        p.drawText(rect(),Qt::AlignCenter,"等待视觉预览");
+        p.setPen(Palette::muted);
+        p.drawText(rect(),Qt::AlignCenter,"等待数据");
         return;
     }
     QRectF frame(QPointF(),image_.size().scaled(size(),Qt::KeepAspectRatio));
     frame.moveCenter(QRectF(rect()).center());
+    QPainterPath path;
+    path.addRoundedRect(frame.adjusted(.5,.5,-.5,-.5),7,7);
+    p.setClipPath(path);
+    p.setRenderHint(QPainter::SmoothPixmapTransform,frame.width()<image_.width());
     p.drawImage(frame,image_);
+    p.setClipping(false);
+    p.setPen(Palette::line);
+    p.drawPath(path);
+    if (boxes_.isEmpty()) return;
     auto font=p.font();
     font.setPixelSize(width()>450 ? 13 : 11);
     font.setWeight(QFont::DemiBold);
@@ -94,9 +101,9 @@ void VisionView::paintEvent(QPaintEvent*)
         const auto& b=d.box;
         QRectF box(frame.left()+b.x()*frame.width(),frame.top()+b.y()*frame.height(),
                    b.width()*frame.width(),b.height()*frame.height());
-        const QColor color(d.matched ? "#50ffd2" : "#74d6ff");
+        const QColor color(d.matched ? Palette::track : Palette::camera);
         p.setBrush(Qt::NoBrush);
-        p.setPen(QPen(QColor(0,10,20,170),3.4));
+        p.setPen(QPen(Palette::paper,3.4));
         p.drawRect(box);
         p.setPen(QPen(color,1.7));
         p.drawRect(box);
@@ -112,7 +119,7 @@ void VisionView::paintEvent(QPaintEvent*)
             p.setPen(QPen(color,1));
             if (j>0 || x!=box.left())
                 p.drawLine(j%2 ? box.bottomLeft() : box.topLeft(),j%2 ? tag.topLeft() : tag.bottomLeft());
-            p.fillRect(tag,QColor(4,17,28,230));
+            p.fillRect(tag,Palette::paper);
             p.setPen(color);
             p.drawText(tag,Qt::AlignCenter,d.label);
             break;

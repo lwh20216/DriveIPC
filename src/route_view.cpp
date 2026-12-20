@@ -7,7 +7,7 @@
 
 namespace console
 {
-RouteView::RouteView(QWidget* parent) : QWidget(parent)
+RouteView::RouteView(QWidget* parent) : Canvas(parent)
 {
     setMinimumSize(300,260);
     setObjectName("routeGraph");
@@ -19,7 +19,7 @@ void RouteView::setRoutes(const QMap<QString,Route>& routes,const QString& focus
 {
     routes_=routes;
     focus_=focus;
-    update();
+    invalidate();
 }
 void RouteView::mousePressEvent(QMouseEvent* e)
 {
@@ -34,15 +34,13 @@ void RouteView::mousePressEvent(QMouseEvent* e)
     selected({});
 }
 
-void RouteView::paintEvent(QPaintEvent*)
+void RouteView::draw(QPainter& p)
 {
-    QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    p.fillRect(rect(),QColor("#0b1523"));
     bounds_.clear();
     if (routes_.isEmpty())
     {
-        p.setPen(QColor("#93aac1"));
+        p.setPen(Palette::muted);
         p.drawText(rect(),Qt::AlignCenter,"等待 RouDi 端口快照");
         return;
     }
@@ -128,7 +126,7 @@ void RouteView::paintEvent(QPaintEvent*)
         if (!bounds_.contains(edge.from) || !bounds_.contains(edge.to)) continue;
         const auto a=bounds_.value(edge.from),b=bounds_.value(edge.to);
         const bool lit=litEdge(edge);
-        QColor color(edge.state==2 ? "#43d9ab" : edge.state==1 ? "#51bdea" : "#627991");
+        QColor color(edge.state==2 ? Palette::track : edge.state==1 ? Palette::camera : Palette::weak);
         if (!lit) color.setAlpha(48);
         p.setPen(QPen(color,lit ? 1.35 : .8,edge.state ? Qt::SolidLine : Qt::DashLine));
         QPointF from(a.center().x(),a.bottom()),to(b.center().x(),b.top());
@@ -170,11 +168,11 @@ void RouteView::paintEvent(QPaintEvent*)
         const bool topic=it.key().startsWith('@'),chosen=focus_==it.key();
         const auto box=it.value();
         const int maxText=std::max(16,int(box.width())-6);
-        p.setOpacity(highlighted.isEmpty() || highlighted.contains(it.key()) ? 1. : .49);
-        p.setPen(QPen(QColor(chosen ? "#ffc273" : topic ? "#27738d" : "#364c66"),chosen ? 2 : 1));
-        p.setBrush(QColor(chosen ? "#3c3329" : topic ? "#103346" : "#1c2a3d"));
+        p.setOpacity(highlighted.isEmpty() || highlighted.contains(it.key()) ? 1. : .7);
+        p.setPen(QPen(chosen ? Palette::blue : topic ? Palette::camera : Palette::line,chosen ? 2 : 1));
+        p.setBrush(chosen ? Palette::selection : Palette::paper);
         p.drawRoundedRect(box,5,5);
-        p.setPen(QColor(chosen ? "#ffcc87" : topic ? "#96e6fb" : "#dbe7f4"));
+        p.setPen(Palette::text);
         if (!topic)
         {
             p.drawText(box,Qt::AlignCenter,p.fontMetrics().elidedText(it.key(),Qt::ElideRight,maxText));
@@ -187,7 +185,7 @@ void RouteView::paintEvent(QPaintEvent*)
         auto small=font;
         small.setPixelSize(compact ? 9 : 10);
         p.setFont(small);
-        p.setPen(QColor("#a7c7df"));
+        p.setPen(Palette::muted);
         const auto rate=route->packets ? QString("%1 Hz · %2/s").arg(route->packets).arg(byteSize(route->bytes)) : "—";
         p.drawText(box.adjusted(0,16,0,0),Qt::AlignCenter,
             p.fontMetrics().elidedText(rate,Qt::ElideRight,maxText));

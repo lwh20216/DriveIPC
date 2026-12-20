@@ -12,7 +12,6 @@
 #include <QDir>
 #include <QFile>
 #include <QHeaderView>
-#include <QHBoxLayout>
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QPushButton>
@@ -23,7 +22,6 @@
 #include <QSpinBox>
 #include <QTableView>
 #include <QUrl>
-#include <QVBoxLayout>
 #include <algorithm>
 
 namespace console
@@ -81,7 +79,7 @@ Column column(const QString& field)
 class TableModel final : public QAbstractTableModel
 {
   public:
-    TableModel(QObject* parent) : QAbstractTableModel(parent) {}
+    using QAbstractTableModel::QAbstractTableModel;
     int rowCount(const QModelIndex& parent = {}) const override { return parent.isValid() ? 0 : int(records_.size()); }
     int columnCount(const QModelIndex& parent = {}) const override { return parent.isValid() ? 0 : int(columns_.size()); }
     QVariant headerData(int section,Qt::Orientation direction,int role) const override
@@ -102,10 +100,35 @@ class TableModel final : public QAbstractTableModel
         if (role==Qt::TextAlignmentRole && meta.number) return int(Qt::AlignRight|Qt::AlignVCenter);
         return {};
     }
-    void replace(QList<Column> columns,QList<Record> records)
+    void replace(const QStringList& headers,QList<Record> records,bool structure=true)
     {
+        if (!structure)
+        {
+            // A growing trace page must not reset the proxy or its selection.
+            const int next=records.size();
+            if (next>rowCount())
+            {
+                beginInsertRows({},rowCount(),next-1);
+                records_+=records.mid(rowCount());
+                endInsertRows();
+            }
+            else if (next<rowCount())
+            {
+                beginRemoveRows({},next,rowCount()-1);
+                records_.resize(next);
+                endRemoveRows();
+            }
+            int first=0,last=next-1;
+            while (first<=last && records[first].raw==records_[first].raw) ++first;
+            while (last>=first && records[last].raw==records_[last].raw) --last;
+            if (first>last) return;
+            records_=std::move(records);
+            emit dataChanged(index(first,0),index(last,columnCount()-1));
+            return;
+        }
         beginResetModel();
-        columns_=std::move(columns);
+        columns_.clear();
+        for (const auto& name:headers) columns_.append(column(name));
         records_=std::move(records);
         endResetModel();
     }
@@ -176,62 +199,43 @@ class RawTelemetry::View
     {
         auto* layout=new QVBoxLayout(owner);
         layout->setContentsMargins(6,6,6,6);
-        auto* tools=new QHBoxLayout;
-        layout->addLayout(tools);
-        source_=new QComboBox(owner);
+        auto* tools=add(layout,new QHBoxLayout);
+        source_=add(tools,new QComboBox);
         source_->setObjectName("rawSource");
         for (const auto& value:sources) source_->addItem(value.first,value.second);
-        process_=new QComboBox(owner);
+        process_=add(tools,new QComboBox(owner));
         process_->setMinimumContentsLength(12);
         process_->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
-        tools->addWidget(source_);
-        tools->addWidget(process_);
-        status_=new QLabel(owner);
+        status_=add(tools,new QLabel(owner));
         status_->setProperty("muted",true);
-        tools->addWidget(status_);
-        auto* actions=new QHBoxLayout;
-        layout->addLayout(actions);
+        auto* actions=add(layout,new QHBoxLayout);
         tools->addStretch();
-        page_=new QSpinBox(owner);
+        page_=add(actions,new QSpinBox(owner));
         page_->setRange(1,1);
         page_->setPrefix("页 ");
         page_->setToolTip("每页 256 行。表头对当前页排序。");
-        actions->addWidget(page_);
-        follow_=new QPushButton("跟随最新",owner);
+        follow_=add(actions,new QPushButton("跟随最新",owner));
         follow_->setCheckable(true);
         follow_->setChecked(true);
-        actions->addWidget(follow_);
         actions->addStretch();
-        auto* detail=new QPushButton("完整行",owner);
-        auto* open=new QPushButton("源文件",owner);
+        auto* detail=add(actions,new QPushButton("完整行"));
+        auto* open=add(actions,new QPushButton("源文件"));
         detail->setToolTip("查看选中记录的全部字段和完整原始行");
         open->setToolTip("打开完整原始监控文件");
-        actions->addWidget(detail);
-        actions->addWidget(open);
 
         model_=new TableModel(owner);
         proxy_=new NumericSort(model_,owner);
-        table_=new QTableView(owner);
+        table_=add(layout,new QTableView,1);
         table_->setObjectName("rawTelemetryTable");
         table_->setMinimumSize(110,46);
         table_->setModel(proxy_);
         table_->setSortingEnabled(true);
-        table_->setAlternatingRowColors(true);
-        table_->setSelectionBehavior(QAbstractItemView::SelectRows);
+        configureTable(table_);
         table_->setSelectionMode(QAbstractItemView::SingleSelection);
-        table_->setEditTriggers(QAbstractItemView::NoEditTriggers);
-        table_->setWordWrap(false);
-        table_->setTextElideMode(Qt::ElideRight);
-        table_->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
-        table_->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
-        table_->verticalHeader()->hide();
-        table_->verticalHeader()->setDefaultSectionSize(25);
         table_->horizontalHeader()->setSectionsMovable(true);
-        table_->horizontalHeader()->setSectionsClickable(true);
-        layout->addWidget(table_,1);
 
-        QObject::connect(source_,&QComboBox::currentIndexChanged,owner,[this] { refresh(folder_,active_); });
-        QObject::connect(process_,&QComboBox::currentIndexChanged,owner,[this] { refresh(folder_,active_); });
+        for (auto* selector:{source_,process_})
+            QObject::connect(selector,&QComboBox::currentIndexChanged,owner,[this] { refresh(folder_,active_); });
         QObject::connect(page_,&QSpinBox::valueChanged,owner,[this] {
             follow_->setChecked(false);
             showPage(true);
@@ -272,55 +276,57 @@ class RawTelemetry::View
         if (path!=path_)
         {
             path_=path;
-            offsets_.clear();
-            scanPosition_=0;
+            resetIndex();
             snapshot_.clear();
             stamp_={};
-            header_.clear();
             append_=traces || name=="pool-history.tsv";
             maps_=name=="maps.tsv";
             system_=name=="system.tsv";
             follow_->setChecked(true);
-            lastPage_=-1;
         }
 
         QFile file(path_);
         if (path_.isEmpty() || !file.open(QIODevice::ReadOnly))
         {
             status_->setText("暂无采样");
-            stamp_={}; lastPage_=-1; offsets_.clear(); scanPosition_=0; header_.clear();
+            resetIndex();
+            shownHeaders_.clear();
+            stamp_={};
             if (model_->rowCount()) model_->replace({},{});
             return;
         }
+        const auto previous=stamp_;
+        if (!stamp_.changed(file) && lastPage_>=0) return;
         if (append_)
         {
-            if (file.size()<scanPosition_)
-            {
-                offsets_.clear();
-                scanPosition_=0;
-                header_.clear();
-            }
+            if (file.size()<=previous.size || previous.inode!=stamp_.inode || previous.device!=stamp_.device)
+                resetIndex();
             file.seek(scanPosition_);
             index(file);
             showPage(false);
         }
         else
         {
-            if (!stamp_.changed(file) && lastPage_>=0) return;
             const auto input=file.readAll();
             if (input==snapshot_ && lastPage_>=0) return;
             snapshot_=input;
-            offsets_.clear();
-            scanPosition_=0;
+            resetIndex();
             QBuffer buffer(&snapshot_);
             buffer.open(QIODevice::ReadOnly);
-            header_.clear();
             index(buffer);
             showPage(true);
         }
     }
 
   private:
+    void resetIndex()
+    {
+        offsets_.clear();
+        header_.clear();
+        scanPosition_=0;
+        lastPage_=-1;
+    }
+
     void index(QIODevice& file)
     {
         if (!scanPosition_)
@@ -375,20 +381,17 @@ class RawTelemetry::View
                 records.append(std::move(row));
             }
         }
-        QList<Column> columns;
-        for (const auto& name:headings) columns.append(column(name));
         const auto scroll=table_->verticalScrollBar()->value();
         const auto hscroll=table_->horizontalScrollBar()->value();
         const bool structure=headings!=shownHeaders_;
         const auto previous=proxy_->mapToSource(table_->currentIndex());
         const auto key=[this](const Record& record) {
-            if (maps_) return record.fields.value(0)+'|'+record.fields.value(1);
             if (append_) return record.raw;
-            if (source_->currentData().toString()=="ports.tsv") return record.fields.value(0)+'|'+record.fields.value(1);
+            if (maps_ || source_->currentData().toString()=="ports.tsv") return record.fields.value(0)+'|'+record.fields.value(1);
             return record.fields.value(0);
         };
         const auto focused=!structure && previous.isValid() ? key(model_->record(previous.row())) : QString{};
-        model_->replace(std::move(columns),std::move(records));
+        model_->replace(headings,std::move(records),structure);
         if (structure)
         {
             for (int i=0;i<model_->columnCount();++i) table_->setColumnWidth(i,model_->meta(i).width);
@@ -398,9 +401,17 @@ class RawTelemetry::View
         }
         for (int col=0;col<model_->columnCount();++col)
         {
-            int width=table_->columnWidth(col);
+            // ASCII is monospaced. Paths with fallback glyphs need exact metrics.
+            const auto metrics=table_->fontMetrics();
+            int pixels=0;
+            qsizetype length=0;
             for (int row=0;row<model_->rowCount();++row)
-                width=std::max(width,table_->fontMetrics().horizontalAdvance(model_->record(row).fields.value(col))+18);
+            {
+                const auto field=model_->record(row).fields.value(col);
+                if (std::all_of(field.cbegin(),field.cend(),[](QChar c){ return c.unicode()<128; })) length=std::max(length,field.size());
+                else pixels=std::max(pixels,metrics.horizontalAdvance(field));
+            }
+            const int width=std::max(pixels,qCeil(length*QFontMetricsF(metrics).horizontalAdvance('0')))+18;
             if (width>table_->columnWidth(col)) table_->setColumnWidth(col,width);
         }
         if (!focused.isEmpty())

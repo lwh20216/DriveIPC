@@ -3,42 +3,30 @@
 #include "bev_view.hpp"
 #include "vision_view.hpp"
 #include <QSplitter>
-#include <QShortcut>
 #include "drive/scene.hpp"
 #include "drive/fusion.hpp"
 
-#include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
-#include <QFontDatabase>
-#include <QGridLayout>
 #include <QHeaderView>
-#include <QHBoxLayout>
 #include <QJsonDocument>
 #include <QPainter>
-#include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QSpinBox>
 #include "route_view.hpp"
 #include "monitor_charts.hpp"
 #include <QPushButton>
-#include <QSet>
 #include <QScrollBar>
 #include <QScrollArea>
 #include <QFileInfo>
 #include <QSignalBlocker>
-#include <QSlider>
 #include <QTabWidget>
 #include <QTableWidget>
-#include <QVBoxLayout>
 #include <algorithm>
 #include <cmath>
-#include <cstring>
-#include <iterator>
-#include <limits>
 
 namespace console
 {
@@ -71,36 +59,25 @@ QString portName(const QString& runtime)
         if (separator>=0) name.truncate(separator);
     }
     if (name.startsWith("pub-")) return topicName(name.mid(4)) + "发布";
-    if (name == "vision") return "视觉处理";
-    if (name == "cloud") return "点云处理";
-    if (name == "radar") return "毫米波处理";
-    if (name == "vehicle") return "车辆状态处理";
-    if (name == "fusion") return "时空融合与跟踪";
-    if (name == "planning") return "离线风险判断";
-    if (name == "scene") return "业务汇总订阅";
-    if (name == "record") return "录制";
-    if (name == "monitor") return "监控";
-    if (name == "inspect") return "内省采集";
-    if (name == "roudi") return "RouDi";
-    if (name == "fast") return "快速订阅者";
-    if (name == "slow") return "慢速订阅者";
+    static const QHash<QString,QString> names{
+        {"vision","视觉处理"}, {"cloud","点云处理"}, {"radar","毫米波处理"},
+        {"vehicle","车辆状态处理"}, {"fusion","时空融合与跟踪"}, {"planning","离线风险判断"},
+        {"scene","业务汇总订阅"}, {"record","录制"}, {"monitor","监控"},
+        {"inspect","内省采集"}, {"roudi","RouDi"}, {"fast","快速订阅者"},
+        {"slow","慢速订阅者"},
+    };
     if (name.startsWith("dynamic")) return "动态订阅者 " + name.section('-',1);
-    return name;
+    return names.value(name,name);
 }
 QString topicName(const QString& stream)
 {
-    if (stream == "camera") return "相机";
-    if (stream == "lidar") return "激光雷达";
-    if (stream == "radar") return "毫米波雷达";
-    if (stream == "state") return "车辆状态";
-    if (stream == "vision") return "视觉结果";
-    if (stream == "cloud") return "点云结果";
-    if (stream == "radar_summary") return "雷达结果";
-    if (stream == "pose") return "定位结果";
-    if (stream == "tracks") return "融合目标";
-    if (stream == "decision") return "模拟风险";
-    if (stream == "stress") return "压力测试";
-    return stream;
+    static const QHash<QString,QString> names{
+        {"camera","相机"}, {"lidar","激光雷达"}, {"radar","毫米波雷达"},
+        {"state","车辆状态"}, {"vision","视觉结果"}, {"cloud","点云结果"},
+        {"radar_summary","雷达结果"}, {"pose","定位结果"}, {"tracks","融合目标"},
+        {"decision","模拟风险"}, {"stress","压力测试"},
+    };
+    return names.value(stream,stream);
 }
 
 QString byteSize(double count)
@@ -113,70 +90,79 @@ QString byteSize(double count)
     return QString::number(count,'f',0)+" B";
 }
 
-namespace
+QLabel* paragraph(QBoxLayout* parent,const QString& text)
 {
-QWidget* tabPage(QTabWidget* tabs,const QString& name,QVBoxLayout*& out)
-{
-    auto* panel=new QWidget(tabs);
-    out = new QVBoxLayout(panel);
-    out->setContentsMargins(5,5,5,5);
-    tabs->addTab(panel,name);
-    return panel;
+    auto* label=add(parent,new QLabel(text));
+    label->setWordWrap(true);
+    return label;
 }
 
+QVBoxLayout* tabPage(QTabWidget* tabs,const QString& name)
+{
+    auto* panel=new QWidget(tabs);
+    auto* out = new QVBoxLayout(panel);
+    out->setContentsMargins(5,5,5,5);
+    tabs->addTab(panel,name);
+    return out;
+}
+
+void configureTable(QTableView* view)
+{
+    view->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
+    view->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    view->setWordWrap(false);
+    view->verticalHeader()->hide();
+    view->setAlternatingRowColors(true);
+    view->setSelectionBehavior(QAbstractItemView::SelectRows);
+    view->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    view->verticalHeader()->setDefaultSectionSize(25);
+}
+
+namespace
+{
 QTableWidget* table(QWidget* parent, const QStringList& fields)
 {
-    auto* output = new QTableWidget(parent);
-    output->setColumnCount(fields.size());
+    auto* output=new QTableWidget(0,fields.size(),parent);
     output->setHorizontalHeaderLabels(fields);
     output->horizontalHeader()->setSectionResizeMode(QHeaderView::ResizeToContents);
     output->horizontalHeader()->setStretchLastSection(true);
-    output->setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
-    output->setWordWrap(false);
-    output->verticalHeader()->hide();
-    output->setAlternatingRowColors(true);
-    output->setSelectionBehavior(QAbstractItemView::SelectRows);
-    output->setEditTriggers(QAbstractItemView::NoEditTriggers);
-    output->verticalHeader()->setDefaultSectionSize(25);
+    configureTable(output);
     return output;
 }
 
 void fill(QTableWidget* table, const Rows& data)
 {
-    const auto point = table->verticalScrollBar()->value();
-    table->setRowCount(data.size());
+    if (table->rowCount()!=data.size()) table->setRowCount(data.size());
     for (int i=0;i<data.size();++i)
         for (int j=0;j<table->columnCount() && j<data[i].size();++j)
         {
             auto* item = table->item(i,j);
             if (!item)
             {
-                item = new QTableWidgetItem;
+                item = new QTableWidgetItem(data[i][j]);
+                item->setToolTip(data[i][j]);
                 table->setItem(i,j,item);
             }
-            if (item->text()!=data[i][j])
+            else if (item->text()!=data[i][j])
             {
                 item->setText(data[i][j]);
                 item->setToolTip(data[i][j]);
             }
         }
-    table->verticalScrollBar()->setValue(point);
 }
 
-QLabel* card(QVBoxLayout* parent, const QString& title)
+QLabel* card(QBoxLayout* parent,const QString& title,bool compact=false)
 {
-    auto* frame = new QWidget;
+    auto* frame=add(parent,new QWidget,1);
     frame->setProperty("card",true);
-    auto* layout = new QVBoxLayout(frame);
-    layout->setContentsMargins(8,6,8,7);
-    auto* heading = new QLabel(title);
+    auto* layout=new QBoxLayout(compact ? QBoxLayout::LeftToRight : QBoxLayout::TopToBottom,frame);
+    layout->setContentsMargins(8,4,8,4);
+    auto* heading=add(layout,new QLabel(title));
     heading->setProperty("muted",true);
-    auto* line = new QLabel("—");
-    line->setWordWrap(true);
+    auto* line=add(layout,new QLabel("—"),1);
+    line->setWordWrap(!compact);
+    if (compact) line->setAlignment(Qt::AlignRight|Qt::AlignVCenter);
     line->setProperty("value",true);
-    layout->addWidget(heading);
-    layout->addWidget(line);
-    parent->addWidget(frame);
     return line;
 }
 
@@ -205,163 +191,113 @@ SubscriberPanel::SubscriberPanel(QWidget* parent) : QWidget(parent)
 {
     auto* layout=new QVBoxLayout(this);
     layout->setContentsMargins(6,4,6,4);
-    auto* heading=new QHBoxLayout;
-    clock_=new QLabel("等待业务输出");
+    auto* heading=add(layout,new QHBoxLayout);
+    clock_=add(heading,new QLabel("等待业务输出"),1);
     clock_->setObjectName("sceneStatus");
-    timeline_=new QLabel;
-    heading->addWidget(clock_,1);
-    heading->addWidget(timeline_);
-    layout->addLayout(heading);
-    tabs_=new QTabWidget;
+    timeline_=add(heading,new QLabel);
+    tabs_=add(layout,new QTabWidget,1);
     tabs_->setObjectName("viewMode");
-    layout->addWidget(tabs_,1);
-    QVBoxLayout* overview;
-    tabPage(tabs_,"点云俯视",overview);
+    auto* overview=tabPage(tabs_,"点云俯视");
     overview->setContentsMargins(6,5,6,4);
-    auto* controls=new QHBoxLayout;
+    auto* controls=add(overview,new QHBoxLayout);
     controls->setSpacing(4);
-    overview->addLayout(controls);
     scene_=new BevView;
     scene_->setObjectName("bevCanvas");
     large_=new QDialog(this);
     large_->setWindowTitle("点云俯视 · Esc 返回");
     auto* canvas=new QVBoxLayout(large_);
     canvas->setContentsMargins(6,6,6,6);
-    auto* expandedBar=new QHBoxLayout;
+    auto* expandedBar=add(canvas,new QHBoxLayout);
     expandedBar->setSpacing(4);
-    canvas->addLayout(expandedBar);
-    expanded_=new BevView;
-    canvas->addWidget(expanded_,1);
+    expanded_=add(canvas,new BevView,1);
     const QStringList names{"点云","聚类框","融合目标","速度矢量","雷达峰值","历史轨迹","相机 FOV"};
-    std::array<QPushButton*,BevView::LayerCount> mainLayers{},largeLayers{};
-    for (int i=0;i<BevView::LayerCount;++i)
-    {
-        auto makeLayer=[&](QHBoxLayout* bar){
-            auto* toggle=new QPushButton(names[i]);
-            toggle->setToolTip("显示或隐藏"+names[i]);
+    const QColor dots[]{Palette::camera,Palette::cluster,Palette::ok,Palette::fused,
+                        Palette::radar,Palette::track,Palette::camera};
+    auto* settings=add(overview,new QHBoxLayout);
+    const auto makeTools=[&](BevView* view,QHBoxLayout* bar,QHBoxLayout* options) {
+        QList<QPushButton*> layers;
+        for (int i=0;i<BevView::LayerCount;++i)
+        {
+            QPixmap dot(8,8);
+            dot.fill(Qt::transparent);
+            QPainter painter(&dot);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(dots[i]);
+            painter.drawEllipse(1,1,6,6);
+            painter.end();
+            auto* toggle=add(bar,new QPushButton(names[i]));
             toggle->setProperty("layer",true);
             toggle->setCheckable(true);
             toggle->setChecked(i!=BevView::Clusters);
-            bar->addWidget(toggle);
-            return toggle;
-        };
-        mainLayers[i]=makeLayer(controls);
-        largeLayers[i]=makeLayer(expandedBar);
-    }
+            toggle->setToolTip("显示或隐藏"+names[i]);
+            toggle->setIconSize(dot.size());
+            QIcon icon;
+            icon.addPixmap(dot,QIcon::Normal,QIcon::On);
+            dot.fill(Qt::transparent);
+            icon.addPixmap(dot,QIcon::Normal,QIcon::Off);
+            toggle->setIcon(icon);
+            layers<<toggle;
+            connect(toggle,&QPushButton::toggled,view,[view,i](bool on){ view->setLayer(BevView::Layer(i),on); });
+        }
+        auto* range=add(options,new QComboBox);
+        range->setObjectName(view==scene_ ? "bevRange" : "expandedRange");
+        for (int m:{30,60,100}) range->addItem(QString("%1 m").arg(m),m);
+        range->setCurrentIndex(1);
+        range->setToolTip("前向显示范围，放大范围不会增加传感器覆盖");
+        auto* mode=add(options,new QComboBox);
+        mode->addItems({"高度","反射强度"});
+        auto* reset=add(options,new QPushButton("复位"));
+        auto home=[range,view]{ view->resetView(range->currentData().toInt()); };
+        connect(range,&QComboBox::currentIndexChanged,view,home);
+        connect(mode,&QComboBox::currentIndexChanged,view,[view](int i){ view->setIntensity(i==1); });
+        connect(reset,&QPushButton::clicked,view,home);
+        struct Tools { QList<QPushButton*> layers; QComboBox *range,*mode; QPushButton* reset; };
+        return Tools{layers,range,mode,reset};
+    };
+    const auto main=makeTools(scene_,controls,settings);
+    const auto full=makeTools(expanded_,expandedBar,expandedBar);
+    // Qt emits these signals only on a value change, so mirroring cannot recurse.
+    const auto mirror=[](auto* a,auto* b,auto signal,auto setter) {
+        connect(a,signal,b,setter);
+        connect(b,signal,a,setter);
+    };
     for (int i=0;i<BevView::LayerCount;++i)
-    {
-        auto syncLayer=[this,i](bool on,QPushButton* partner){
-            {
-                const QSignalBlocker block(partner);
-                partner->setChecked(on);
-            }
-            for (auto* view:{scene_,expanded_}) view->setLayer(BevView::Layer(i),on);
-        };
-        connect(mainLayers[i],&QPushButton::toggled,this,[syncLayer,partner=largeLayers[i]](bool on){ syncLayer(on,partner); });
-        connect(largeLayers[i],&QPushButton::toggled,this,[syncLayer,partner=mainLayers[i]](bool on){ syncLayer(on,partner); });
-    }
+        mirror(main.layers[i],full.layers[i],&QPushButton::toggled,&QPushButton::setChecked);
+    mirror(main.range,full.range,&QComboBox::currentIndexChanged,&QComboBox::setCurrentIndex);
+    mirror(main.mode,full.mode,&QComboBox::currentIndexChanged,&QComboBox::setCurrentIndex);
+    connect(main.reset,&QPushButton::clicked,full.reset,&QPushButton::click);
     controls->addStretch();
-    auto* settings=new QHBoxLayout;
-    overview->addLayout(settings);
-    auto* range=new QComboBox;
-    range->setObjectName("bevRange");
-    auto* expandedRange=new QComboBox;
-    expandedRange->setObjectName("expandedRange");
-    for (auto* combo:{range,expandedRange})
-    {
-        for (int m:{30,60,100}) combo->addItem(QString("%1 m").arg(m),m);
-        combo->setCurrentIndex(1);
-        combo->setToolTip("前向显示范围，放大范围不会增加传感器覆盖");
-    }
-    settings->addWidget(range);
-    expandedBar->addWidget(expandedRange);
-    auto* mode=new QComboBox;
-    mode->addItems({"高度","反射强度"});
-    auto* expandedMode=new QComboBox;
-    expandedMode->addItems({"高度","反射强度"});
-    settings->addWidget(mode);
-    expandedBar->addWidget(expandedMode);
-    auto syncMode=[this](int i,QComboBox* partner){
-        {
-            const QSignalBlocker block(partner);
-            partner->setCurrentIndex(i);
-        }
-        for (auto* view:{scene_,expanded_}) view->setIntensity(i==1);
-    };
-    connect(mode,&QComboBox::currentIndexChanged,this,[syncMode,expandedMode](int i){ syncMode(i,expandedMode); });
-    connect(expandedMode,&QComboBox::currentIndexChanged,this,[syncMode,mode](int i){ syncMode(i,mode); });
-    auto* reset=new QPushButton("复位");
-    settings->addWidget(reset);
-    auto* expandedReset=new QPushButton("复位");
-    expandedBar->addWidget(expandedReset);
-    const auto home=[this,range] {
-        for (auto* view:{scene_,expanded_}) view->resetView(range->currentData().toInt());
-    };
-    auto syncRange=[this](QComboBox* source,QComboBox* partner){
-        {
-            const QSignalBlocker block(partner);
-            partner->setCurrentIndex(source->currentIndex());
-        }
-        const int m=source->currentData().toInt();
-        for (auto* view:{scene_,expanded_}) view->resetView(m);
-    };
-    connect(reset,&QPushButton::clicked,this,home);
-    connect(expandedReset,&QPushButton::clicked,this,[this,expandedRange]{
-        expanded_->resetView(expandedRange->currentData().toInt());
-    });
-    connect(range,&QComboBox::currentIndexChanged,this,[syncRange,range,expandedRange]{ syncRange(range,expandedRange); });
-    connect(expandedRange,&QComboBox::currentIndexChanged,this,[syncRange,expandedRange,range]{ syncRange(expandedRange,range); });
     expandedBar->addStretch();
-    auto* back=new QPushButton("返回   Esc");
-    expandedBar->addWidget(back);
+    auto* back=add(expandedBar,new QPushButton("返回   Esc"));
     connect(back,&QPushButton::clicked,large_,&QDialog::close);
     settings->addStretch();
-    auto* focus=new QPushButton("视觉优先");
+    auto* focus=add(settings,new QPushButton("视觉优先"));
     focus->setCheckable(true);
-    settings->addWidget(focus);
-    auto* expand=new QPushButton("全屏 BEV");
+    auto* expand=add(settings,new QPushButton("全屏 BEV"));
     expand->setObjectName("bevExpand");
-    settings->addWidget(expand);
     connect(expand,&QPushButton::clicked,this,[this] {
         expanded_->showFrame(latest_["streams"].toObject());
         large_->showFullScreen();
         large_->raise();
     });
-    auto* split=new QSplitter(Qt::Vertical);
+    auto* split=add(overview,new QSplitter(Qt::Vertical),1);
     split->setChildrenCollapsible(false);
     split->setHandleWidth(6);
-    overview->addWidget(split,1);
     split->addWidget(scene_);
     auto* detail=new QWidget;
     auto* bottom=new QHBoxLayout(detail);
     bottom->setContentsMargins(0,0,0,0);
-    thumbnail_=new VisionView;
-    bottom->addWidget(thumbnail_,3);
-    auto* metrics=new QWidget;
-    auto* grid=new QGridLayout(metrics);
-    grid->setContentsMargins(0,0,0,0);
-    grid->setSpacing(4);
-    bottom->addWidget(metrics,2);
-    const auto metric=[grid](int i,const QString& title) {
-        auto* frame=new QWidget;
-        frame->setProperty("card",true);
-        auto* row=new QHBoxLayout(frame);
-        row->setContentsMargins(8,4,8,4);
-        auto* label=new QLabel(title);
-        label->setProperty("muted",true);
-        row->addWidget(label);
-        auto* value=new QLabel("—");
-        value->setAlignment(Qt::AlignRight|Qt::AlignVCenter);
-        value->setProperty("value",true);
-        row->addWidget(value,1);
-        grid->addWidget(frame,i,0);
-        return value;
-    };
-    vision_=metric(0,"视觉");
-    cloud_=metric(1,"点云");
-    radar_=metric(2,"雷达");
-    pose_=metric(3,"位姿");
-    decision_=metric(4,"模拟规则");
+    thumbnail_=add(bottom,new VisionView,3);
+    auto* metrics=add(bottom,new QWidget,2);
+    auto* metricsList=new QVBoxLayout(metrics);
+    metricsList->setContentsMargins(0,0,0,0);
+    metricsList->setSpacing(4);
+    vision_=card(metricsList,"视觉",true);
+    cloud_=card(metricsList,"点云",true);
+    radar_=card(metricsList,"雷达",true);
+    pose_=card(metricsList,"位姿",true);
+    decision_=card(metricsList,"模拟规则",true);
     split->addWidget(detail);
     split->setSizes({350,255});
     connect(focus,&QPushButton::toggled,this,[scene=scene_,metrics,focus](bool enabled) {
@@ -369,38 +305,22 @@ SubscriberPanel::SubscriberPanel(QWidget* parent) : QWidget(parent)
         metrics->setHidden(enabled);
         focus->setText(enabled ? "双视图" : "视觉优先");
     });
-    legend_=new QLabel;
+    legend_=paragraph(overview);
     legend_->setObjectName("bevLegend");
     legend_->setProperty("muted",true);
-    legend_->setWordWrap(true);
-    overview->addWidget(legend_);
-    timing_=new QLabel;
-    timing_->setWordWrap(true);
+    timing_=paragraph(overview);
     timing_->setObjectName("bevTiming");
-    overview->addWidget(timing_);
-    QVBoxLayout* polar;
-    tabPage(tabs_,"雷达回波",polar);
-    radarView_=new BevView;
-    polar->addWidget(radarView_,1);
-    radarStatus_=new QLabel;
-    radarStatus_->setWordWrap(true);
-    polar->addWidget(radarStatus_);
-    QVBoxLayout* list;
-    tabPage(tabs_,"融合明细",list);
-    targetStatus_=new QLabel;
-    targetStatus_->setWordWrap(true);
-    list->addWidget(targetStatus_);
+    auto* polar=tabPage(tabs_,"雷达回波");
+    radarView_=add(polar,new BevView,1);
+    radarStatus_=paragraph(polar);
+    auto* list=tabPage(tabs_,"融合明细");
+    targetStatus_=paragraph(list);
     targets_=table(this,{"ID","相机类别","前向 / 左向 (m)","纵向估速 (m/s)","回波强度","累计命中"});
     list->addWidget(targets_,1);
-    QVBoxLayout* raw;
-    tabPage(tabs_,"订阅快照",raw);
-    auto* note=new QLabel("scene 的业务结果，含采集时间戳。数组预览已截短，完整快照见 scene.json。");
-    note->setWordWrap(true);
-    raw->addWidget(note);
-    raw_=new QPlainTextEdit;
+    auto* raw=tabPage(tabs_,"订阅快照");
+    paragraph(raw,"scene 的业务结果，含采集时间戳。数组预览已截短，完整快照见 scene.json。");
+    raw_=add(raw,new QPlainTextEdit,1);
     raw_->setReadOnly(true);
-    raw_->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont));
-    raw->addWidget(raw_,1);
     connect(tabs_,&QTabWidget::currentChanged,this,[this] { render(); });
     display({});
 }
@@ -411,10 +331,12 @@ quint64 SubscriberPanel::sourceTime(quint64 stamp) const
     return period_ && stamp>=start_ ? start_+(stamp-start_)%period_ : stamp;
 }
 
-void SubscriberPanel::refresh(const QString& directory,bool active,quint64 start,quint64 period)
+void SubscriberPanel::refresh(const QString& directory,bool active,quint64 start,quint64 period,bool defer)
 {
+    const bool waking=std::exchange(defer_,defer) && !defer;
     start_=start;
     period_=period;
+    if (waking && current_==directory) render();
     if (current_ != directory)
     {
         current_=directory;
@@ -434,12 +356,7 @@ void SubscriberPanel::refresh(const QString& directory,bool active,quint64 start
     if (active)
     {
         historyLoaded_=false;
-        QFile file(fileIn(directory,"scene.json"));
-        if (file.open(QIODevice::ReadOnly))
-        {
-            if (stamp_.changed(file)) display(file.readAll());
-        }
-        else if (!latest_.isEmpty()) { stamp_={}; display({}); }
+        stamp_.refresh(fileIn(directory,"scene.json"),[this](const QByteArray& data){ display(data); });
         timeline_->setText("实时取样");
         return;
     }
@@ -525,6 +442,8 @@ void SubscriberPanel::showRaw() { tabs_->setCurrentIndex(3); }
 void SubscriberPanel::display(const QByteArray& row)
 {
     latest_=object(row);
+    if (large_->isVisible()) expanded_->showFrame(latest_["streams"].toObject());
+    rendered_.fill(false);
     render();
 }
 
@@ -536,14 +455,17 @@ void SubscriberPanel::render()
     const auto tracks=streams["tracks"].toObject(),vision=streams["vision"].toObject();
     const auto cameraTime=quint64(tracks["camera_us"].toInteger());
     sourceStamps_={sourceTime(utc(vision)),sourceTime(utc(cloud)),sourceTime(utc(radar)),sourceTime(utc(pose))};
+
+    const auto tab=tabs_->currentIndex();
+    if (defer_ || tab<0 || rendered_[tab]) return;
+    rendered_[tab]=true;
     const auto pid=latest_.value("observer_pid").toInteger();
     const auto count=std::count_if(streams.begin(),streams.end(),[](const QJsonValue& entry) {
         return entry.isObject() && !entry.toObject().isEmpty();
     });
     clock_->setText(!count ? "等待读取业务输出" :
         QString("scene%1   %2 / 6 路输出").arg(pid>0 ? " · PID "+QString::number(pid) : "").arg(count));
-    if (large_->isVisible()) expanded_->showFrame(streams);
-    if (tabs_->currentIndex()==3)
+    if (tab==3)
     {
         auto snapshot=latest_;
         QJsonObject compact;
@@ -570,7 +492,7 @@ void SubscriberPanel::render()
         raw_->verticalScrollBar()->setValue(scroll);
         return;
     }
-    if (tabs_->currentIndex()==1)
+    if (tab==1)
     {
         radarView_->showFrame(streams,true);
         radarStatus_->setText(radar["calibrated"].toBool() ?
@@ -581,7 +503,7 @@ void SubscriberPanel::render()
         return;
     }
     const auto objects=tracks["objects"].toArray();
-    if (tabs_->currentIndex()==2)
+    if (tab==2)
     {
         targetStatus_->setText(QString("融合帧 #%1 · %2 个点云聚类 · 速度由轨迹估计，类别取自相机关联，未使用标注")
                                .arg(displayValue(tracks,"seq")).arg(objects.size()));
@@ -605,7 +527,7 @@ void SubscriberPanel::render()
     scene_->showFrame(streams);
     legend_->setText(cloud.isEmpty() ? "等待点云 · 可拖动中间分隔条调节画面" :
         cloud["point_format"]!="xyzi" ? "旧快照未保存实测点，请重新回放" :
-        QString("青框 相机  ·  绿框 相机+雷达  ·  紫框 雷达  ·  灰框 聚类%1%2")
+        QString("蓝框 相机  ·  绿框 相机+雷达  ·  紫框 雷达  ·  灰框 聚类%1%2")
             .arg(scene_->radarAligned() ? "  ·  红点 强度峰" : "")
             .arg(scene_->hasFov() ? "" : "  ·  无视场数据"));
     const bool same=ref && utc(tracks)==ref && cloud["seq"]==tracks["seq"];
@@ -634,8 +556,7 @@ void SubscriberPanel::render()
     const bool evaluated=same && ref==utc(decision) && decision["seq"]==tracks["seq"];
     decision_->setText(!evaluated ? "等待同帧" : !code ? "未评估" :
         code==2 ? QString("近距提示 #%1").arg(displayValue(decision,"track_id")) : "未触发");
-    const QString style=evaluated && code==2 ? "color:#ff957b" : "";
-    if (decision_->styleSheet()!=style) decision_->setStyleSheet(style);
+    tint(decision_,evaluated && code==2 ? Palette::warning : Palette::text);
     thumbnail_->showFrame(vision,same ? tracks : QJsonObject{});
 }
 
@@ -655,75 +576,54 @@ TelemetryPanel::TelemetryPanel(Page page,TraceIndex& traces,QWidget* parent)
 {
     auto* layout=new QVBoxLayout(this);
     layout->setContentsMargins(4,4,4,4);
-    tabs_=new QTabWidget(this);
+    tabs_=add(layout,new QTabWidget);
     tabs_->setObjectName("viewMode");
-    layout->addWidget(tabs_);
-    QVBoxLayout* overviewLayout;
-    tabPage(tabs_,"易读视图",overviewLayout);
     auto* scroll=new QScrollArea;
     scroll->setWidgetResizable(true);
     scroll->setFrameShape(QFrame::NoFrame);
-    auto* summaryBody=new QWidget(scroll);
+    auto* summaryBody=new QWidget;
     scroll->setWidget(summaryBody);
-    overviewLayout->addWidget(scroll,1);
+    tabs_->addTab(scroll,"易读视图");
     auto* summary=new QVBoxLayout(summaryBody);
     summary->setContentsMargins(2,2,2,2);
-    stamp_=new QLabel("运行后查看实测数据");
+    stamp_=paragraph(summary);
     stamp_->setProperty("muted",true);
-    stamp_->setWordWrap(true);
-    auto* heading = new QHBoxLayout;
-    heading->addWidget(stamp_, 1);
-    summary->addLayout(heading);
-    auto* tiles=new QHBoxLayout;
-    summary->addLayout(tiles);
+    auto* tiles=add(summary,new QHBoxLayout);
     QStringList names,headers;
+    QList<QPair<QString,QString>> files;
     if (page_==Page::Topology)
     {
         names={"已观察主题","发布端口","订阅端口"};
         headers={"主题","取样端","帧/s","载荷/s","累计帧"};
-        files_={{"RouDi 端口","ports.tsv"},{"订阅队列","queues.tsv"},{"服务发现","discovery.tsv"},
+        files={{"RouDi 端口","ports.tsv"},{"订阅队列","queues.tsv"},{"服务发现","discovery.tsv"},
                 {"RouDi 吞吐","throughput.tsv"},{"应用取样","@traces"}};
     }
     else if (page_==Page::Memory)
     {
         names={"内存池","多读者匹配","共享内存用量"};
         headers={"组","块大小","使用率","已用 / 总量","峰值","最低空闲"};
-        files_={{"池快照","pools.tsv"},{"池历史","pool-history.tsv"},{"共享内存映射","maps.tsv"},{"Chunk 事件","@traces"}};
+        files={{"池快照","pools.tsv"},{"池历史","pool-history.tsv"},{"共享内存映射","maps.tsv"},{"Chunk 事件","@traces"}};
     }
     else
     {
         names={"/dev/shm 使用量","可用系统内存","采集进程 / 线程"};
         headers={"进程","PID","状态","CPU %","线程","RSS","PSS"};
-        files_={{"进程采样","processes.tsv"},{"系统采样","system.tsv"},{"共享内存映射","maps.tsv"}};
+        files={{"进程采样","processes.tsv"},{"系统采样","system.tsv"},{"共享内存映射","maps.tsv"}};
     }
-    for (int i=0;i<3;++i)
-    {
-        auto* stack=new QVBoxLayout;
-        summary_[i]=card(stack,names[i]);
-        tiles->addLayout(stack,1);
-    }
-    message_=new QLabel;
-    message_->setWordWrap(true);
-    summary->addWidget(message_);
+    for (int i=0;i<3;++i) summary_[i]=card(tiles,names[i]);
+    message_=paragraph(summary);
     if (page_==Page::Topology)
     {
-        route_=new RouteView;
-        summary->addWidget(route_,3);
-        detail_=new QLabel;
-        detail_->setWordWrap(true);
+        route_=add(summary,new RouteView,3);
+        detail_=paragraph(summary);
         detail_->setObjectName("routeDetails");
         detail_->setMinimumHeight(40);
-        summary->addWidget(detail_);
         route_->selected=[this](QString key) {
             focus_=key;
-            topology(folder_,active_);
+            topology();
         };
     }
-    if (page_==Page::Resources)
-    {
-        trends_=new Trends;
-        summary->addWidget(trends_);
-    }
+    if (page_==Page::Resources) trends_=add(summary,new Trends);
     primary_=table(this,headers);
     summary->addWidget(primary_,page_==Page::Topology ? 2 : 1);
     if (page_==Page::Topology)
@@ -744,12 +644,11 @@ TelemetryPanel::TelemetryPanel(Page page,TraceIndex& traces,QWidget* parent)
     }
     if (page_==Page::Memory)
     {
-        auto* details=new QTabWidget;
-        QVBoxLayout *sampleLayout,*mappingLayout;
-        tabPage(details,"同一 Chunk 的收发记录",sampleLayout);
-        tabPage(details,"进程共享内存映射",mappingLayout);
-        secondary_=table(this,{"样本","段 / 偏移","取样进程","已释放"});
-        filter_ = new QComboBox;
+        details_=new QTabWidget;
+        auto* sampleLayout=tabPage(details_,"同一 Chunk 的收发记录");
+        auto* mappingLayout=tabPage(details_,"进程共享内存映射");
+        auto* pages=add(sampleLayout,new QHBoxLayout);
+        filter_=add(pages,new QComboBox);
         filter_->setObjectName("chunkFilter");
         filter_->addItem("全部主题", QString{});
         for (const auto kind : {drive::Kind::Lidar, drive::Kind::Camera, drive::Kind::Radar, drive::Kind::State,
@@ -759,80 +658,83 @@ TelemetryPanel::TelemetryPanel(Page page,TraceIndex& traces,QWidget* parent)
             const auto stream = QString::fromLatin1(drive::name(kind));
             filter_->addItem(topicName(stream), stream);
         }
-        recent_ = new QPushButton("收发时间线");
-        recent_->setObjectName("primary");
+        recent_=add(pages,new QPushButton("收发时间线"));
         connect(recent_, &QPushButton::clicked, this, [this] { showChunk(0); });
-        auto* pages=new QHBoxLayout;
-        sampleLayout->addLayout(pages);
-        pages->addWidget(filter_);
-        pages->addWidget(recent_);
         pages->addStretch();
-        chunkPage_=new QSpinBox;
+        chunkPage_=add(pages,new QSpinBox);
         chunkPage_->setObjectName("chunkPage");
         chunkPage_->setPrefix("页 ");
         chunkPage_->setRange(1,1);
-        pages->addWidget(chunkPage_);
-        detail_=new QLabel;
-        detail_->setWordWrap(true);
-        sampleLayout->addWidget(detail_);
-        connect(chunkPage_,&QSpinBox::valueChanged,this,[this]{ memory(folder_,active_); });
+        detail_=paragraph(sampleLayout);
+        connect(chunkPage_,&QSpinBox::valueChanged,this,[this]{ memory(); });
+        secondary_=table(this,{"样本","段 / 偏移","取样进程","已释放"});
         secondary_->setObjectName("chunkTable");
-        secondary_->horizontalHeader()->setStretchLastSection(true);
         sampleLayout->addWidget(secondary_);
         connect(filter_, &QComboBox::currentIndexChanged, this, [this] {
             const QSignalBlocker block(chunkPage_);
             chunkPage_->setValue(1);
-            memory(folder_, active_);
+            memory();
         });
         connect(secondary_, &QTableWidget::cellActivated, this, [this](int row, int) { showChunk(row); });
-        mappings_=table(this,{"进程","PID","共享段文件","虚拟地址范围","映射长度"});
-        mappingLayout->addWidget(mappings_);
-        auto* mappingHelp=new QLabel("同一共享段在各进程的虚拟地址可以不同。映射长度表示地址范围，占用内存请查看系统资源页的 PSS。");
-        mappingHelp->setWordWrap(true);
-        mappingLayout->addWidget(mappingHelp);
-        summary->addWidget(details,2);
+        mappings_=add(mappingLayout,table(this,{"进程","PID","共享段文件","虚拟地址范围","映射长度"}));
+        paragraph(mappingLayout,"同一共享段在各进程的虚拟地址可以不同。映射长度表示地址范围，占用内存请查看系统资源页的 PSS。");
+        summary->addWidget(details_,2);
+        connect(details_,&QTabWidget::currentChanged,this,[this]{ refresh(folder_,active_,true); });
     }
 
-    QVBoxLayout* rawLayout;
-    tabPage(tabs_,"原始数据",rawLayout);
-    raw_=new RawTelemetry(files_,this);
-    rawLayout->addWidget(raw_,1);
-    connect(tabs_,&QTabWidget::currentChanged,this,[this] { refresh(folder_,active_); });
-    overview({},false);
+    raw_=new RawTelemetry(files,this);
+    tabs_->addTab(raw_,"原始数据");
+    connect(tabs_,&QTabWidget::currentChanged,this,[this] { refresh(folder_,active_,true); });
+    refresh({},false,true);
 }
 
-void TelemetryPanel::refresh(const QString& folder,bool active)
+void TelemetryPanel::refresh(const QString& folder,bool active,bool force)
 {
     if (folder_!=folder)
     {
         focus_.clear();
         if (chunkPage_) { const QSignalBlocker block(chunkPage_); chunkPage_->setValue(1); }
     }
+    force=force || folder_!=folder || active_!=active;
     folder_=folder;
     active_=active;
-    if (tabs_->currentIndex()==0) overview(folder,active);
-    else rawView(folder,active);
-}
-
-void TelemetryPanel::overview(const QString& folder,bool active)
-{
+    if (tabs_->currentIndex()!=0) return raw_->refresh(folder,active);
+    traces_.refresh(folder);
+    bool dirty=force || revision_!=traces_.revision();
+    revision_=traces_.revision();
+    auto sample=[&](const QString& name,qint64 tail=0) {
+        dirty|=stamps_[name].refresh(observed(folder,name,active),[&](const QByteArray& data){ tables_[name]=rows(data); },tail);
+    };
+    if (page_==Page::Topology)
+    {
+        sample("ports.tsv");
+        sample("playback.tsv");
+        paused_=active && tables_["playback.tsv"].value(0).value(3)=="1";
+        dirty|=active && !paused_; // The live 1 s rate window expires even without new events.
+    }
+    else
+    {
+        sample("system.tsv");
+        if (page_==Page::Memory) sample("pools.tsv");
+        if (page_==Page::Resources || details_->currentIndex()==1) sample("processes.tsv");
+        if (page_==Page::Resources) sample("resources.tsv",16384);
+        else if (details_->currentIndex()==1) sample("maps.tsv");
+    }
+    dirty|=stamps_["result"].refresh(folder.isEmpty() ? QString{} : fileIn(folder,"result.json"),
+                                     [this](const QByteArray& data){ result_=object(data); });
+    if (!dirty) return;
     stamp_->setText(folder.isEmpty() ? "运行后查看实测数据" :
                     active ? "实时采样  ·  RouDi / Linux" : "运行记录  ·  运行期间保存的最后快照");
-    if (page_==Page::Topology) topology(folder,active);
-    else if (page_==Page::Memory) memory(folder,active);
-    else resources(folder,active);
+    if (page_==Page::Topology) topology();
+    else if (page_==Page::Memory) memory();
+    else resources();
 }
 
-void TelemetryPanel::rawView(const QString& folder,bool active)
-{
-    raw_->refresh(folder,active);
-}
-
-void TelemetryPanel::topology(const QString& folder,bool active)
+void TelemetryPanel::topology()
 {
     QMap<QString,Route> routes;
     int publishers=0,subscribers=0;
-    for (const auto& line:rows(readFile(observed(folder,"ports.tsv",active))))
+    for (const auto& line:tables_.value("ports.tsv"))
     {
         if (line.size()!=5 || (line[0]!="PUB" && line[0]!="SUB")) continue;
         auto& route=routes[line[4]];
@@ -841,18 +743,16 @@ void TelemetryPanel::topology(const QString& folder,bool active)
         if (line[0]=="PUB") { route.pubs<<node; route.publishers[node]=line[1]; ++publishers; }
         else { route.subs<<node; route.subscribers[node]=line[1]; ++subscribers; }
     }
-    traces_.refresh(folder);
     const auto& trace=traces_.events();
     quint64 last=0;
     for (const auto& e:trace)
         if (e.type=="publish") last=std::max(last,e.ns);
-    const bool paused=active && !folder.isEmpty() && readFile(fileIn(folder,"playback.tsv")).split('\t').value(3)=="1";
-    const auto right=active && !paused ? drive::ns() : last;
+    const auto right=active_ && !paused_ ? drive::ns() : last;
     const auto left=right>1000000000ULL ? right-1000000000ULL : 0;
     for (const auto& e:trace)
     {
         auto route=routes.find(e.stream);
-        if (route==routes.end() || e.ns<left || (active && !paused && e.ns>right)) continue;
+        if (route==routes.end() || e.ns<left || (active_ && !paused_ && e.ns>right)) continue;
         if (e.type=="take") route->observed.insert(e.node);
         if (e.type=="publish") { route->bytes+=e.bytes; ++route->packets; }
     }
@@ -862,8 +762,7 @@ void TelemetryPanel::topology(const QString& folder,bool active)
         if (route==routes.end() || match.publish.ns<left || match.publish.crc.isEmpty()) continue;
         for (const auto& r:match.readers) route->matched.insert(r.take.node);
     }
-    const auto totals=active || folder.isEmpty() ? QJsonObject{} :
-        object(readFile(fileIn(folder,"result.json")))["published"].toObject();
+    const auto totals=active_ ? QJsonObject{} : result_["published"].toObject();
     Rows result;
     QStringList keys,links,ports;
     for (auto it=routes.cbegin();it!=routes.cend();++it)
@@ -915,14 +814,14 @@ void TelemetryPanel::topology(const QString& folder,bool active)
     summary_[1]->setText(QString::number(publishers));
     summary_[2]->setText(QString::number(subscribers));
     message_->setText(QString("%1  ·  蓝线 发布 / take   绿线 同块匹配   虚线 未观测")
-        .arg(paused ? "暂停前 1 s" : active ? "最近 1 s" : "最后发布窗口 1 s"));
+        .arg(paused_ ? "暂停前 1 s" : active_ ? "最近 1 s" : "最后发布窗口 1 s"));
 }
 
-void TelemetryPanel::memory(const QString& folder,bool active)
+void TelemetryPanel::memory()
 {
     Rows pools;
     QList<QPair<int,int>> ranges;
-    auto samples=rows(readFile(observed(folder,"pools.tsv",active)));
+    auto samples=tables_.value("pools.tsv");
     samples.erase(std::remove_if(samples.begin(),samples.end(),[](const auto& row) {
         return row.size()!=6 || row[0]=="snapshot_ns";
     }),samples.end());
@@ -946,7 +845,6 @@ void TelemetryPanel::memory(const QString& folder,bool active)
     }
     summary_[0]->setText(QString::number(pools.size()));
 
-    traces_.refresh(folder);
     int failures=0,recovered=0,waits=0;
     for (const auto& row : traces_.events())
     {
@@ -955,6 +853,28 @@ void TelemetryPanel::memory(const QString& folder,bool active)
         recovered += row.type=="recovered";
     }
     const auto& matches=traces_.fanout();
+    if (details_->currentIndex()==0) showEvidence(matches);
+    else showMappings();
+    const auto& result=result_;
+    summary_[1]->setText(result.contains("same_chunk_fanout_samples") ?
+                         QString("%1 条 · 整次运行").arg(result["same_chunk_fanout_samples"].toInteger()) :
+                         QString("%1 条 · 最近事件").arg(matches.size()));
+    const auto system=tables_.value("system.tsv");
+    QString usage="—";
+    for (const auto& row : system)
+        if (row.size()>1 && row[0]=="dev_shm_used_bytes")
+            usage=byteSize(row[1].toDouble());
+    summary_[2]->setText(usage);
+    const auto loanFailures=result.contains("loan_failures") ? result["loan_failures"].toInt() : failures;
+    const auto recovers=result.contains("pool_recoveries") ? result["pool_recoveries"].toInt() : recovered;
+    const auto delayed=!result.isEmpty() && !result.contains("loan_waits") ? QString("—") :
+        QString::number(result.contains("loan_waits") ? result["loan_waits"].toInt() : waits);
+    message_->setText(QString("%1 · 等待 %2 · 失败 %3 · 恢复 %4 · 黄线为使用峰值")
+                      .arg(result.isEmpty() ? "近期借块" : "运行借块").arg(delayed).arg(loanFailures).arg(recovers));
+}
+
+void TelemetryPanel::showEvidence(const QList<ChunkTrace>& matches)
+{
     const QString stream=filter_->currentData().toString();
     Rows evidence;
     displayed_.clear();
@@ -992,11 +912,15 @@ void TelemetryPanel::memory(const QString& folder,bool active)
         secondary_->item(i,2)->setToolTip(displayed_[i].publish.node+" → "+evidence[i][2]);
     recent_->setEnabled(!evidence.isEmpty());
     recent_->setText(evidence.isEmpty() ? "暂无记录" : "本页首条时间线");
+}
+
+void TelemetryPanel::showMappings()
+{
     QHash<QString,QString> names;
-    for (const auto& row : rows(readFile(observed(folder,"processes.tsv",active))))
+    for (const auto& row : tables_.value("processes.tsv"))
         if (row.size()==7 && row[0]!="pid") names.insert(row[0],portName(row[1]));
     Rows mappings;
-    for (const auto& row : rows(readFile(observed(folder,"maps.tsv",active))))
+    for (const auto& row : tables_.value("maps.tsv"))
     {
         if (row.size()!=2 || row[0]=="pid") continue;
         const auto addresses=row[1].section(' ',0,0);
@@ -1008,21 +932,6 @@ void TelemetryPanel::memory(const QString& folder,bool active)
         mappings.append({names.value(row[0],"—"),row[0],row[1].mid(storage),addresses,byteSize(end-begin)});
     }
     fill(mappings_,mappings);
-    const auto result=folder.isEmpty() ? QJsonObject{} : object(readFile(fileIn(folder,"result.json")));
-    summary_[1]->setText(result.contains("same_chunk_fanout_samples") ?
-                         QString("%1 条 · 整次运行").arg(result["same_chunk_fanout_samples"].toInteger()) :
-                         QString("%1 条 · 最近事件").arg(matches.size()));
-    const auto system=rows(readFile(observed(folder,"system.tsv",active)));
-    summary_[2]->setText("—");
-    for (const auto& row : system)
-        if (row.size()>1 && row[0]=="dev_shm_used_bytes")
-            summary_[2]->setText(byteSize(row[1].toDouble()));
-    const auto loanFailures=result.contains("loan_failures") ? result["loan_failures"].toInt() : failures;
-    const auto recovers=result.contains("pool_recoveries") ? result["pool_recoveries"].toInt() : recovered;
-    const auto delayed=!result.isEmpty() && !result.contains("loan_waits") ? QString("—") :
-        QString::number(result.contains("loan_waits") ? result["loan_waits"].toInt() : waits);
-    message_->setText(QString("%1 · 等待 %2 · 失败 %3 · 恢复 %4 · 黄线为使用峰值")
-                      .arg(result.isEmpty() ? "近期借块" : "运行借块").arg(delayed).arg(loanFailures).arg(recovers));
 }
 
 void TelemetryPanel::showChunk(int row)
@@ -1075,35 +984,31 @@ void setupChunkTimeline(QDialog* window, const ChunkTrace& sample)
         entries.append({QString::number(us, 'f', 3), e.event, portName(e.node), QString::number(e.pid), e.note});
     }
     fill(events, entries);
-    events->horizontalHeader()->setSectionResizeMode(3, QHeaderView::ResizeToContents);
     for (int i=0; i<timeline.size(); ++i)
     {
         events->item(i,0)->setToolTip(QString::number(timeline[i].ns)+" ns");
         events->item(i,0)->setTextAlignment(Qt::AlignRight | Qt::AlignVCenter);
-        events->item(i,1)->setForeground(timeline[i].event=="take" ? QColor("#6fd8ff") : QColor("#65debd"));
+        events->item(i,1)->setForeground(timeline[i].event=="take" ? Palette::camera : Palette::track);
         if (timeline[i].event=="publish")
             for (int column=0; column<events->columnCount(); ++column)
-                events->item(i,column)->setBackground(QColor("#24415b"));
+                events->item(i,column)->setBackground(Palette::selection);
     }
     layout->addWidget(events, 1);
-    auto* help = new QLabel("时间来自各进程的单调时钟埋点。悬停首列可看原始纳秒值。"
+    auto* help=paragraph(layout,"时间来自各进程的单调时钟埋点。悬停首列可看原始纳秒值。"
                             "release 仅代表该进程交还引用，缺少记录也可能是日志窗口截断。");
-    help->setWordWrap(true);
     help->setProperty("muted", true);
-    layout->addWidget(help);
     auto* close = new QDialogButtonBox(QDialogButtonBox::Close);
     close->button(QDialogButtonBox::Close)->setText("关闭");
     QObject::connect(close, &QDialogButtonBox::rejected, window, &QDialog::close);
     layout->addWidget(close);
 }
 
-void TelemetryPanel::resources(const QString& folder,bool active)
+void TelemetryPanel::resources()
 {
-    traces_.refresh(folder);
-    trends_->refresh(folder,traces_.events());
-    const auto usage=rows(readFile(observed(folder,"processes.tsv",active)));
+    trends_->refresh(tables_.value("resources.tsv"),traces_.events());
+    const auto usage=tables_.value("processes.tsv");
     QHash<QString,double> system;
-    for (const auto& row : rows(readFile(observed(folder,"system.tsv",active))))
+    for (const auto& row : tables_.value("system.tsv"))
         if (row.size()>1 && row[0]!="metric") system.insert(row[0],row[1].toDouble());
     const auto number=[&](const QString& key) {return system.value(key,-1);};
     summary_[0]->setText(byteSize(number("dev_shm_used_bytes"))+" / "+byteSize(number("dev_shm_capacity_bytes")));
