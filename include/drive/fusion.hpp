@@ -10,6 +10,8 @@ constexpr uint32_t TRACK_RADAR = 1U, TRACK_VELOCITY = 2U, TRACK_CAMERA = 4U, TRA
 constexpr uint32_t SYNC_RADAR_POSE = 32U, SYNC_FOV = 64U;
 constexpr uint32_t SYNC_POSE = 1U, SYNC_CAMERA = 2U, SYNC_RADAR = 4U, SYNC_CALIBRATED = 8U, SYNC_DEADLINE = 16U;
 
+constexpr uint32_t SYNC_RADAR_REUSED = 128U, SYNC_DEGRADED = 256U;
+
 struct TrackMeta
 {
     uint64_t cameraUs, radarUs, poseBeforeUs, poseAfterUs;
@@ -33,6 +35,8 @@ struct FusionFrame
     Header source;
     TrackMeta meta;
     std::vector<Track> tracks;
+    // Process-local monotonic times, never serialized into TrackMeta.
+    uint64_t queuedNs = 0, combineStartNs = 0, combineNs = 0;
 };
 
 struct Decision
@@ -44,8 +48,10 @@ struct Decision
 class Fusion
 {
   public:
-    explicit Fusion(const std::string& calibration);
+    explicit Fusion(const std::string& calibration, const std::string& sync = "strict");
     ~Fusion();
+    uint64_t waitNs() const;
+    void expire(const std::function<void(const FusionFrame&)>& publish);
     void accept(const Header& header, const std::function<void(const FusionFrame&)>& publish);
   private:
     class Impl;

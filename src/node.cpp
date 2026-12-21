@@ -1,6 +1,7 @@
 #include "drive/core.hpp"
 #include "drive/fusion.hpp"
 #include "drive/processing.hpp"
+#include "drive/prefetch.hpp"
 #include "drive/scene.hpp"
 #include "iceoryx_posh/popo/wait_set.hpp"
 #include <array>
@@ -10,6 +11,7 @@
 #include <iterator>
 #include <limits>
 #include <stdexcept>
+#include <sys/resource.h>
 #include <type_traits>
 #include <unistd.h>
 
@@ -142,6 +144,8 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
             if (!frame.sequence) frames.back().sequence=ordinal;
         }
     }
+    const auto prefetch = args.get("prefetch","off");
+    if (prefetch != "off" && prefetch != "on") throw std::runtime_error("expected --prefetch off|on");
     std::cout << "READY " << name(stream) << std::endl;
     const auto start = gate(args.get("gate"));
     const auto clock=args.get("clock");
@@ -153,6 +157,9 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
     uint64_t stamp = origin;
     for (uint64_t loop = 0; (loop < loops || repeat) && running(); ++loop)
     {
+        std::unique_ptr<Prefetch> reader;
+        if (dataset && stream == Kind::Lidar && prefetch == "on" && !frames.empty())
+            reader = std::make_unique<Prefetch>(*dataset,frames);
         const auto base = seq;
         if (frames.empty()) waitReplay(clock,loop*period+end-origin,start,speed);
         for (const auto& f : frames)
@@ -171,6 +178,7 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
             auto* head = packet.data();
             if (!head)
             {
+                if (reader) reader->pop(nullptr);
                 log.event("loan_failed", stream, seq, f.size);
                 continue;
             }
@@ -179,8 +187,12 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
             if (dataset)
             {
                 const auto before=ns();
-                dataset->read(f, target);
-                log.event("read_ns",stream,seq,f.size,ns()-before);
+                uint64_t readNs = 0;
+                if (reader) readNs = reader->pop(target);
+                else dataset->read(f,target);
+                const auto blocked = ns()-before;
+                log.event("read_ns",stream,seq,f.size,reader ? readNs : blocked);
+                if (stream == Kind::Lidar) log.event("read_block_ns",stream,seq,f.size,blocked);
             }
             else std::memset(target, static_cast<int>(seq & 255), f.size);
             head->reserved = f.format;
@@ -188,6 +200,9 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
             deliver(packet,log,f.stamp,false);
         }
     }
+    struct rusage usage{};
+    if (dataset && stream == Kind::Lidar && getrusage(RUSAGE_SELF,&usage) == 0)
+        log.event("peak_rss_kib",stream,seq,0,usage.ru_maxrss);
     if (dataset && running()) emitEnd(publisher,stream,seq,stamp,log);
 }
 
@@ -265,7 +280,7 @@ class Logic
         if (role_ == "fusion")
         {
             output_ = Kind::Tracks;
-            fusion_ = std::make_unique<Fusion>(calibration(args));
+            fusion_ = std::make_unique<Fusion>(calibration(args),args.get("sync","strict"));
         }
         if (role_ == "planning") output_ = Kind::Decision;
         if (output_ != Kind::Stress)
@@ -299,7 +314,7 @@ class Logic
             previousUs_=h.utcUs;
             emit(*publish_,Kind::Pose,h,sample,trace_);
         }
-        if (fusion_) fuse(h);
+        if (fusion_) fuse(&h);
         if (role_ == "planning")
         {
             const auto meta = unpack<TrackMeta>(h,true);
@@ -309,8 +324,13 @@ class Logic
         }
     }
 
-    void end(const Header& h) { if (fusion_) fuse(h); }
-    void afterDispatch() { if (scene_) scene_->refresh(); }
+    void end(const Header& h) { if (fusion_) fuse(&h); }
+    uint64_t waitNs() const { return fusion_ ? fusion_->waitNs() : 50000000; }
+    void afterDispatch()
+    {
+        if (fusion_ && !fusion_->waitNs()) fuse(nullptr);
+        if (scene_) scene_->refresh();
+    }
     void finish()
     {
         if (scene_) scene_->flush();
@@ -328,13 +348,17 @@ class Logic
     {
         const auto size = static_cast<uint32_t>(sizeof(Result)+r.detail.size());
         trace_.event("result",output_,h.sequence,size,r.summary.count,nullptr,r.summary.a);
-        if (r.inferenceNs) trace_.event("inference_ns",output_,h.sequence,size,r.inferenceNs);
+        if (r.inferenceNs)
+        {
+            trace_.event("inference_ns",output_,h.sequence,size,r.inferenceNs);
+            trace_.event("inference_start_ns",output_,h.sequence,size,r.inferenceStartNs);
+        }
         emit(*publish_,output_,h,r.summary,trace_,r.detail,r.format);
     }
 
-    void fuse(const Header& h)
+    void fuse(const Header* h)
     {
-        fusion_->accept(h,[this](const FusionFrame& frame) {
+        const auto publish = [this](const FusionFrame& frame) {
             const auto size = sizeof(TrackMeta) + frame.tracks.size() * sizeof(Track);
             trace_.event("result",Kind::Tracks,frame.source.sequence,static_cast<uint32_t>(size),
                          frame.tracks.size(),nullptr,frame.meta.flags);
@@ -345,7 +369,17 @@ class Logic
                              Kind::Tracks,frame.source.sequence,0,count);
             }
             emit(*publish_,Kind::Tracks,frame.source,frame.meta,trace_,frame.tracks,TRACKS_FORMAT);
-        });
+            const auto seq = frame.source.sequence;
+            trace_.event("combine_start_ns",Kind::Tracks,seq,0,frame.combineStartNs);
+            trace_.event("combine_ns",Kind::Tracks,seq,0,frame.combineNs);
+            if (frame.meta.flags & SYNC_RADAR)
+            {
+                const auto delta = int64_t(frame.source.utcUs) - int64_t(frame.meta.radarUs);
+                trace_.event("radar_age_ms",Kind::Tracks,seq,0,frame.meta.flags,nullptr,delta/1000.,frame.meta.radarUs);
+            }
+        };
+        if (h) fusion_->accept(*h,publish);
+        else fusion_->expire(publish);
     }
 
     std::string role_;
@@ -409,7 +443,7 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
             }
             if (ready) std::cout << "READY " << role << std::endl;
         }
-        const auto events = wait.timedWait(iox::units::Duration::fromMilliseconds(50));
+        const auto events = wait.timedWait(iox::units::Duration::fromNanoseconds(logic.waitNs()));
         for (size_t i = 0; i < streams.size(); ++i)
         {
             auto& sub = *subscribers[i];
@@ -513,7 +547,8 @@ int main(int argc, char** argv)
     {
         if (argc < 2 || std::string(argv[1]) == "--help")
         {
-            std::cout << "driveipc publish|consume|stress|reserve|inspect|source-info [--manifest FILE|--capture FILE ...]\n";
+            std::cout << "driveipc publish|consume|stress|reserve|inspect|source-info [--manifest FILE|--capture FILE]"
+                         " [--sync strict|adaptive] [--prefetch on|off (lidar)]\n";
             return argc < 2 ? 2 : 0;
         }
         const Options args(argc, argv);

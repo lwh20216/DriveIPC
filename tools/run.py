@@ -225,7 +225,8 @@ def stats(run):
                     ("fusion","radar_associated"): "radar_associations", ("fusion","confirmed"): "confirmed_observations"}
     pipeline_steps = {("planning","publish"): "lidar_to_decision", ("scene","take"): "lidar_to_scene_input"}
     perception = dict.fromkeys(role_metrics.values(),0)
-    sync_flags = {1:"pose_frames", 2:"camera_frames", 4:"radar_frames", 16:"sync_deadline_frames"}
+    sync_flags = {1:"pose_frames", 2:"camera_frames", 4:"radar_frames", 16:"sync_deadline_frames",
+                  128:"radar_reused_frames", 256:"degraded_frames"}
     perception.update(dict.fromkeys(sync_flags.values(),0))
     durations = {name:[] for name in pipeline_steps.values()}
     inference, streams = [], {}
@@ -491,6 +492,8 @@ def supervise(args, out):
                     switch += source
                     if args.calibration:
                         switch += ("--calibration", args.calibration)
+                if label == "fusion":
+                    switch += ("--sync", args.sync)
                 if label == "vision":
                     switch += ("--model", args.model, "--vision-threads", args.vision_threads, "--confidence", args.confidence)
                 node(label, "consume", "--role", label, "--queue", args.queue, "--qos", args.qos, *switch)
@@ -498,6 +501,7 @@ def supervise(args, out):
             for label in senders:
                 node(label, "publish", "--stream", label[4:], *source, "--speed", args.speed,
                      "--gate", gate, "--loops", args.loops, "--duration", args.duration, "--qos", args.qos,
+                     "--prefetch", args.prefetch if label == "pub-lidar" else "off",
                      "--offset-us",clock.start-clock.first,"--clock",clock.path,"--repeat",int(args.repeat))
             wait_for(lambda: ready([*consumers, *senders]),
                      13, "real-world topology did not connect")
@@ -568,6 +572,8 @@ def main():
     p.add_argument("--vision-threads", type=int, default=2)
     p.add_argument("--confidence", type=float, default=0.35)
     p.add_argument("--speed", type=float, default=1, help="replay clock multiplier (0.1–4); the first pass keeps source UTC")
+    p.add_argument("--sync", choices=("strict","adaptive"), default="strict", help="fusion wait policy")
+    p.add_argument("--prefetch", choices=("off","on"), default="off", help="two-slot LiDAR read-ahead")
     p.add_argument("--duration", type=int, default=0, help="limit each pass to the first N source seconds; 0 means full input")
     p.add_argument("--start", type=float, default=0, help="seconds from first sensor sample")
     p.add_argument("--paused", action="store_true", help="wait for resume in the control file")

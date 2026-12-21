@@ -13,7 +13,7 @@ struct Processed
     Result summary{};
     std::vector<unsigned char> detail;
     uint32_t format = 0;
-    uint64_t inferenceNs = 0;
+    uint64_t inferenceNs = 0, inferenceStartNs = 0;
 };
 
 constexpr uint32_t VISION_FORMAT = 0x32534956;

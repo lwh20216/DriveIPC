@@ -177,7 +177,19 @@ bool validPose(const Vehicle& pose)
 class Fusion::Impl
 {
   public:
-    explicit Impl(const std::string& calibration) : camera_(calibration) {}
+    Impl(const std::string& calibration, const std::string& sync)
+        : camera_(calibration), adaptive_(sync == "adaptive")
+    {
+        if (!adaptive_ && sync != "strict") throw std::runtime_error("expected --sync strict|adaptive");
+    }
+
+    uint64_t waitNs() const
+    {
+        constexpr uint64_t normal = 50000000;
+        if (!wakeNs_) return normal;
+        const auto now = ns();
+        return now >= wakeNs_ ? 0 : std::min(normal,wakeNs_-now);
+    }
 
     void accept(const Header& h, const std::function<void(const FusionFrame&)>& publish)
     {
@@ -192,6 +204,12 @@ class Fusion::Impl
             seen_[stream] = true;
             store(h);
         }
+        drain(publish);
+    }
+
+    void drain(const std::function<void(const FusionFrame&)>& publish)
+    {
+        wakeNs_ = 0;
         while (!clouds_.empty())
         {
             const auto stamp = clouds_.front().source.utcUs;
@@ -201,13 +219,41 @@ class Fusion::Impl
             // reference, no later sample can be closer. The matching tolerances
             // filter candidates, they do not require one more 4 Hz radar scan.
             const auto lastPoseTime = std::max({stamp,vision ? vision->stamp : stamp,radar ? radar->stamp : stamp});
-            const auto ready = readyAt(1,stamp) && readyAt(2,stamp) && readyAt(3,lastPoseTime);
-            const auto deadline = newest_[0]-stamp >= MAX_WAIT;
-            if (!ready && !deadline) break;
+            const bool cameraReady = readyAt(1,stamp), radarReady = readyAt(2,stamp);
+            const bool poseReady = readyAt(3,lastPoseTime);
+            const bool ready = cameraReady && radarReady && poseReady;
+            if (!ready && newest_[0]-stamp < MAX_WAIT)
+            {
+                if (!adaptive_) break;
+                // Parallel wall-clock budgets measured from this cloud's arrival.
+                // A late stream may still contribute while another one is pending.
+                const auto start = clouds_.front().queuedNs;
+                const auto now = ns();
+                const auto waitFor = [&](bool done,uint64_t budget) {
+                    const auto due = start + budget;
+                    if (!done && due > now && (!wakeNs_ || due < wakeNs_)) wakeNs_ = due;
+                };
+                waitFor(radarReady,80000000);
+                waitFor(cameraReady,115000000);
+                waitFor(poseReady,130000000);
+                if (wakeNs_) break;
+            }
             auto frame = std::move(clouds_.front());
             clouds_.pop_front();
             if (!ready) frame.meta.flags |= SYNC_DEADLINE;
+            if (adaptive_)
+            {
+                if (radar && radar->stamp < stamp && (!radarReady || radar->stamp == previousRadar_))
+                    frame.meta.flags |= SYNC_RADAR_REUSED;
+                if (radar) previousRadar_ = radar->stamp;
+            }
+            frame.combineStartNs = ns();
             combine(frame);
+            frame.combineNs = ns()-frame.combineStartNs;
+            constexpr auto required = SYNC_CAMERA | SYNC_RADAR | SYNC_POSE | SYNC_RADAR_POSE;
+            if (adaptive_ && (!ready || (frame.meta.flags & SYNC_RADAR_REUSED)
+                              || (frame.meta.flags & required) != required))
+                frame.meta.flags |= SYNC_DEGRADED;
             publish(frame);
         }
     }
@@ -262,7 +308,7 @@ class Fusion::Impl
             if (h.reserved != CLOUD_FORMAT || meta.points > MAX_PREVIEW_POINTS || meta.boxes > MAX_BOXES
                 || start+meta.boxes*sizeof(Box3d) != h.bytes)
                 throw std::runtime_error("invalid point-cloud output");
-            FusionFrame frame{h,{},{}};
+            FusionFrame frame{h,{},{},ns()};
             for (const auto& box : readArray<Box3d>(data,start,meta.boxes))
                 if (boxValid(box)) frame.tracks.push_back({box,0,0,0,0,0,-1,0,0,-1});
             clouds_.push_back(std::move(frame));
@@ -465,6 +511,8 @@ class Fusion::Impl
     }
 
     CameraCalibration camera_;
+    const bool adaptive_;
+    uint64_t wakeNs_ = 0, previousRadar_ = 0;
     std::array<uint64_t,4> newest_{};
     std::array<bool,4> ended_{}, seen_{};
     std::deque<FusionFrame> clouds_;
@@ -475,7 +523,10 @@ class Fusion::Impl
     uint32_t nextId_ = 1;
 };
 
-Fusion::Fusion(const std::string& calibration) : impl_(std::make_unique<Impl>(calibration)) {}
+Fusion::Fusion(const std::string& calibration, const std::string& sync)
+    : impl_(std::make_unique<Impl>(calibration,sync)) {}
+uint64_t Fusion::waitNs() const { return impl_->waitNs(); }
+void Fusion::expire(const std::function<void(const FusionFrame&)>& publish) { impl_->drain(publish); }
 Fusion::~Fusion() = default;
 void Fusion::accept(const Header& h, const std::function<void(const FusionFrame&)>& publish) { impl_->accept(h,publish); }
 

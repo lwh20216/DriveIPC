@@ -169,9 +169,9 @@ Processed VisionDetector::process(const Header& h)
 #ifdef DRIVE_VISION
     if (model_)
     {
-        const auto start = ns();
+        result.inferenceStartNs = ns();
         detections = model_->detect(image);
-        result.inferenceNs = ns()-start;
+        result.inferenceNs = ns()-result.inferenceStartNs;
     }
 #endif
     result.summary = {detections.size(),detections.empty() ? 0 : detections.front().score,double(image.width),double(image.height)};

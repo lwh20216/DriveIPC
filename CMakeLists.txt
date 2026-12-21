@@ -75,9 +75,9 @@ if(DRIVE_QT)
 endif()
 
 if(BUILD_TESTING)
-    add_executable(drive-unit tests/unit.cpp)
+    add_executable(drive-unit tests/unit.cpp src/fusion.cpp src/processing.cpp)
     drive_target(drive-unit 14)
-    target_link_libraries(drive-unit PRIVATE drive-core)
+    target_link_libraries(drive-unit PRIVATE drive-core drive-vision)
     add_test(NAME drive-unit COMMAND drive-unit)
 
     if(DRIVE_QT)
