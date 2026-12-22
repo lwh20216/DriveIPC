@@ -338,6 +338,22 @@ class Dashboard final : public QMainWindow
         source_->setProperty("muted",true);
         source_->setTextInteractionFlags(Qt::TextSelectableByMouse);
         source_->setSizePolicy(QSizePolicy::Ignored,QSizePolicy::Preferred);
+        sync_=add(toolbar,new QComboBox);
+        sync_->setObjectName("syncPolicy");
+        sync_->addItem("离线预匹配","indexed");
+        sync_->addItem("严格同步","strict");
+        sync_->addItem("限时同步","adaptive");
+        sync_->setToolTip("离线预匹配仅提前索引时间戳。严格同步等待各路越过参考时刻。限时同步允许有标记的回退。");
+        batch_=add(toolbar,new QComboBox);
+        batch_->setObjectName("ruleBatch");
+        batch_->addItem("单帧取样",1);
+        for (int n=2;n<=8;++n) batch_->addItem(QString("批量 ×%1").arg(n),n);
+        batch_->setCurrentIndex(7);
+        batch_->setToolTip("规则进程每次唤醒最多连续取样的帧数");
+        prefetch_=add(toolbar,new QCheckBox("点云预读"));
+        prefetch_->setObjectName("lidarPrefetch");
+        prefetch_->setToolTip("双缓冲提前读取 LiDAR 文件，增加一次复制和两个缓冲槽");
+        button(toolbar,"策略对比",[this] { console::compareReplays(this,runs_,current_); });
         run_=button(toolbar,"运行场景",[this] { start("replay"); });
         run_->setObjectName("primary");
         pause_=button(toolbar,"暂停",[this] {
@@ -478,6 +494,9 @@ class Dashboard final : public QMainWindow
         const auto logView=argument("--log-view");
         if (!logView.isEmpty()) historyTabs_->setCurrentIndex(logView.toInt());
         selectValue(qos_,argument("--qos"));
+        selectValue(sync_,argument("--sync"));
+        selectValue(batch_,argument("--batch").toInt());
+        if (!argument("--prefetch").isEmpty()) prefetch_->setChecked(argument("--prefetch")=="on");
         selectValue(speed_,argument("--speed").toDouble());
         if (!argument("--queue").isEmpty()) fifo_->setValue(argument("--queue").toInt());
         if (QCoreApplication::arguments().contains("--no-record")) record_->setChecked(false);
@@ -948,6 +967,12 @@ class Dashboard final : public QMainWindow
         for (const auto& field : fields)
             if (config.contains(field.first)) field.second->setValue(config[field.first].toInt());
         if (config.contains("bytes")) bytes_->setValue(config["bytes"].toInt()/1024);
+        if (scenario=="replay")
+        {
+            selectValue(sync_,config["sync"].toString("strict"));
+            selectValue(batch_,config["batch"].toInt(1));
+            prefetch_->setChecked(config["prefetch"].toString()=="on");
+        }
         if (config.contains("speed")) selectValue(speed_,config["speed"].toDouble());
         repeating_->setChecked(config["repeat"].toBool());
         record_->setChecked(!config["no_record"].toBool());
@@ -991,6 +1016,9 @@ class Dashboard final : public QMainWindow
         speed_->setEnabled(idle || activeReplay());
         repeating_->setEnabled(idle);
         record_->setEnabled(idle);
+        sync_->setEnabled(idle);
+        batch_->setEnabled(idle);
+        prefetch_->setEnabled(idle);
         for (auto* item : {stress_,pool_,historyRefresh_,recovery_}) item->setEnabled(idle);
         regression_->setEnabled(idle && dataset_ && captureSource_);
         bench_->setEnabled(idle && (dataset_ || benchInput_->currentData().toString()=="synthetic"));
@@ -1059,6 +1087,8 @@ class Dashboard final : public QMainWindow
             if (scenario=="replay")
             {
                 command+=source;
+                command+=QStringList{"--sync",sync_->currentData().toString(),"--batch",batch_->currentData().toString(),
+                                     "--prefetch",prefetch_->isChecked() ? "on" : "off"};
                 command+=QStringList{"--start",QString::number(seekStartMs_/1000.0,'f',3),"--speed",speed_->currentData().toString()};
                 if (paused) command+="--paused";
                 if (repeating_->isChecked()) command+="--repeat";
@@ -1515,7 +1545,8 @@ class Dashboard final : public QMainWindow
     std::array<QDockWidget*,5> docks_{};
     QMenu* viewMenu_;
     QCheckBox *record_,*repeating_,*alignSource_;
-    QComboBox* speed_;
+    QComboBox *speed_,*sync_,*batch_;
+    QCheckBox* prefetch_;
     QLabel *status_,*source_,*frameLabel_,*sensorStatus_,*chart_;
     QPushButton *storage_,*run_,*pause_,*stop_,*stress_,*pool_,*bench_,*continuous_,*recovery_,*regression_,*folder_,*historyRefresh_;
     QAction* useRecording_;

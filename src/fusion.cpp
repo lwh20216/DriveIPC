@@ -1,4 +1,5 @@
 #include "drive/fusion.hpp"
+#include "drive/replay.hpp"
 
 #include <array>
 #include <cmath>
@@ -126,6 +127,49 @@ void append(std::deque<Timed<T>>& queue, uint64_t stamp, T value, size_t capacit
     if (queue.size() > capacity) queue.pop_front();
 }
 
+// Only timestamps are indexed. A scheduled sample is never treated as
+// received until its processed result arrives on the corresponding topic.
+struct ReplayIndex
+{
+    struct Target { uint64_t stamp; bool valid; };
+    struct Row { uint64_t cloud; Target camera, radar; };
+
+    static Target closest(const std::vector<uint64_t>& times, uint64_t stamp, uint64_t window)
+    {
+        if (times.empty()) return {0,false};
+        auto it = std::lower_bound(times.begin(),times.end(),stamp);
+        if (it==times.end() || (it!=times.begin() && stamp-*std::prev(it)<=*it-stamp)) --it;
+        return {*it,distanceUs(stamp,*it)<=window};
+    }
+
+    ReplayIndex(const Dataset& source, uint64_t offset, uint64_t duration)
+        : range(source.events(),offset,duration)
+    {
+        std::vector<uint64_t> cameras, radars;
+        for (const auto& e : source.events())
+        {
+            if (!range.contains(e.stamp)) continue;
+            if (e.stream==Kind::Camera) cameras.push_back(e.stamp);
+            if (e.stream==Kind::Radar) radars.push_back(e.stamp);
+        }
+        for (const auto& e : source.events())
+            if (e.stream==Kind::Lidar && range.contains(e.stamp))
+                rows.push_back({e.stamp,closest(cameras,e.stamp,CAMERA_WINDOW),closest(radars,e.stamp,RADAR_WINDOW)});
+    }
+
+    const Row* find(uint64_t stamp) const
+    {
+        if (stamp<range.origin) return nullptr;
+        const auto key = range.origin+(stamp-range.origin)%range.period();
+        const auto it = std::lower_bound(rows.begin(),rows.end(),key,
+            [](const Row& row,uint64_t t) { return row.cloud<t; });
+        return it!=rows.end() && it->cloud==key ? &*it : nullptr;
+    }
+
+    ReplayRange range;
+    std::vector<Row> rows;
+};
+
 struct ImageDetections
 {
     VisionMeta image{};
@@ -177,10 +221,12 @@ bool validPose(const Vehicle& pose)
 class Fusion::Impl
 {
   public:
-    Impl(const std::string& calibration, const std::string& sync)
+    Impl(const std::string& calibration, const std::string& sync, const Dataset* source,
+         uint64_t offset, uint64_t duration)
         : camera_(calibration), adaptive_(sync == "adaptive")
     {
-        if (!adaptive_ && sync != "strict") throw std::runtime_error("expected --sync strict|adaptive");
+        if (sync=="indexed" && source) index_=std::make_unique<ReplayIndex>(*source,offset,duration);
+        else if (!adaptive_ && sync!="strict") throw std::runtime_error("expected strict, adaptive or indexed with replay input");
     }
 
     uint64_t waitNs() const
@@ -219,7 +265,17 @@ class Fusion::Impl
             // reference, no later sample can be closer. The matching tolerances
             // filter candidates, they do not require one more 4 Hz radar scan.
             const auto lastPoseTime = std::max({stamp,vision ? vision->stamp : stamp,radar ? radar->stamp : stamp});
-            const bool cameraReady = readyAt(1,stamp), radarReady = readyAt(2,stamp);
+            bool cameraReady = readyAt(1,stamp), radarReady = readyAt(2,stamp);
+            if (index_)
+            {
+                // Missing or dropped expected results retain strict watermark/EOS fallback.
+                if (const auto* row=index_->find(stamp))
+                {
+                    const auto shift=stamp-row->cloud;
+                    cameraReady |= !row->camera.valid || (vision && vision->stamp==row->camera.stamp+shift);
+                    radarReady |= !row->radar.valid || (radar && radar->stamp==row->radar.stamp+shift);
+                }
+            }
             const bool poseReady = readyAt(3,lastPoseTime);
             const bool ready = cameraReady && radarReady && poseReady;
             if (!ready && newest_[0]-stamp < MAX_WAIT)
@@ -512,6 +568,7 @@ class Fusion::Impl
 
     CameraCalibration camera_;
     const bool adaptive_;
+    std::unique_ptr<ReplayIndex> index_;
     uint64_t wakeNs_ = 0, previousRadar_ = 0;
     std::array<uint64_t,4> newest_{};
     std::array<bool,4> ended_{}, seen_{};
@@ -523,8 +580,9 @@ class Fusion::Impl
     uint32_t nextId_ = 1;
 };
 
-Fusion::Fusion(const std::string& calibration, const std::string& sync)
-    : impl_(std::make_unique<Impl>(calibration,sync)) {}
+Fusion::Fusion(const std::string& calibration, const std::string& sync, const Dataset* source,
+               uint64_t offset, uint64_t duration)
+    : impl_(std::make_unique<Impl>(calibration,sync,source,offset,duration)) {}
 uint64_t Fusion::waitNs() const { return impl_->waitNs(); }
 void Fusion::expire(const std::function<void(const FusionFrame&)>& publish) { impl_->drain(publish); }
 Fusion::~Fusion() = default;

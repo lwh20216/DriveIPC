@@ -195,8 +195,16 @@ void SceneSink::accept(const Header& header)
 
 void SceneSink::refresh()
 {
-    if (dirty_ && ns()-lastSnapshot_>=100000000)
-        flush();
+    if (!dirty_) return;
+    const auto elapsed=ns()-lastSnapshot_;
+    if (elapsed<100000000) return;
+    // The rule consumer normally follows Tracks by a fraction of a cycle.
+    // Defer a mismatched snapshot without blocking dispatch or hiding a stalled rule process.
+    const auto tracks=frames_.find(Kind::Tracks), decision=frames_.find(Kind::Decision);
+    if (elapsed<150000000 && tracks!=frames_.end() &&
+        (decision==frames_.end() || decision->second.sequence!=tracks->second.sequence ||
+         decision->second.utc!=tracks->second.utc)) return;
+    flush();
 }
 
 void SceneSink::flush()

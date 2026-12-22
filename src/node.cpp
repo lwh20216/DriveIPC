@@ -2,6 +2,7 @@
 #include "drive/fusion.hpp"
 #include "drive/processing.hpp"
 #include "drive/prefetch.hpp"
+#include "drive/replay.hpp"
 #include "drive/scene.hpp"
 #include "iceoryx_posh/popo/wait_set.hpp"
 #include <array>
@@ -117,29 +118,29 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
     iox::popo::UntypedPublisher publisher(topic(session, stream), publishOptions(block));
     std::unique_ptr<Dataset> dataset;
     std::vector<Event> frames;
-    uint64_t origin=0,end=0;
+    uint64_t origin=0,end=0,period=0;
     if (stress)
     {
         const auto hz = args.number("hz", 50, 1, 10000);
         const auto count = args.number("count", 400, 1, 500000);
         const auto length = args.number("bytes", 1024 * 1024, 1, MAX_BYTES);
         for (uint64_t i = 0; i < count; ++i) frames.push_back({i * 1000000 / hz, stream, {}, static_cast<uint32_t>(length)});
-        end=frames.back().stamp;
+        period=frames.back().stamp+200000;
     }
     else
     {
         dataset = openSource(args.get("manifest"),args.get("capture"));
         const auto duration = args.number("duration",0,0,86400)*1000000;
-        origin=dataset->events().front().stamp+args.number("offset-us",0,0,86400000000ULL);
-        end=dataset->events().back().stamp;
-        if (origin>end || end-origin>86400000000ULL) throw std::runtime_error("invalid source replay range");
-        if (duration) end=std::min(end,origin+duration);
+        const ReplayRange range(dataset->events(),args.number("offset-us",0,0,86400000000ULL),duration);
+        origin=range.origin;
+        end=range.end;
+        period=range.period();
         uint64_t ordinal=0;
         for (const auto& frame : dataset->events())
         {
             if (frame.stream!=stream) continue;
             ++ordinal;
-            if (frame.stamp<origin || (duration && frame.stamp-origin>=duration)) continue;
+            if (!range.contains(frame.stamp)) continue;
             frames.push_back(frame);
             if (!frame.sequence) frames.back().sequence=ordinal;
         }
@@ -152,7 +153,6 @@ void publisher(const Options& args, const std::string& session, Trace& log, bool
     const auto loops = args.number("loops", 1, 1, 50);
     const auto repeat=dataset && args.number("repeat",0,0,1);
     const auto speed = args.real("speed",1,0.1,4);
-    const auto period = end-origin+(dataset ? 750000 : 200000);
     uint64_t seq = args.number("seq-base", 0, 0, 100000000);
     uint64_t stamp = origin;
     for (uint64_t loop = 0; (loop < loops || repeat) && running(); ++loop)
@@ -280,7 +280,12 @@ class Logic
         if (role_ == "fusion")
         {
             output_ = Kind::Tracks;
-            fusion_ = std::make_unique<Fusion>(calibration(args),args.get("sync","strict"));
+            const auto sync=args.get("sync","strict");
+            std::unique_ptr<Dataset> source;
+            if (sync=="indexed") source=openSource(args.get("manifest"),args.get("capture"));
+            const auto calib=source && args.get("calibration").empty() ? source->calibration() : calibration(args);
+            fusion_ = std::make_unique<Fusion>(calib,sync,source.get(),args.number("offset-us",0,0,86400000000ULL),
+                                               args.number("duration",0,0,86400)*1000000);
         }
         if (role_ == "planning") output_ = Kind::Decision;
         if (output_ != Kind::Stress)
@@ -410,6 +415,9 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
     else if (role == "scene") streams = {Kind::Vision, Kind::Cloud, Kind::RadarResult, Kind::Pose, Kind::Tracks, Kind::Decision};
     else if (role == "slow") streams = {kind(args.get("stream", "lidar"))};
     else throw std::runtime_error("unknown consumer role " + role);
+    // Only the single-input rule consumer drains bursts. Keep multi-input
+    // dispatch round-robin and preserve the deliberate delay of slow readers.
+    const auto batch = role=="planning" ? args.number("batch",8,1,8) : 1;
     Logic logic(role, log, args, session);
     std::vector<std::unique_ptr<iox::popo::UntypedSubscriber>> subscribers;
     for (const auto stream : streams)
@@ -451,34 +459,37 @@ void consume(const Options& args, const std::string& session, Trace& log, const 
             for (const auto* event : events)
             {
                 if (!event->doesOriginateFrom(&sub)) continue;
-                auto sample = sub.take();
-                if (sample.has_error()) continue;
-                const auto at=ns();
-                Header copy{};
-                const ChunkStamp stamp(sample.value());
-                uint32_t crc=0;
-                uint64_t processing=0;
+                for (uint64_t n=0; n<batch && running() && (n==0 || sub.hasData()); ++n)
                 {
-                    Received hold(sub, sample.value());
-                    const auto& head = hold.header();
-                    if (head.stream != streams[i] || ended[i]) throw std::runtime_error("unexpected input stream state");
-                    if (isEnd(head))
+                    auto sample = sub.take();
+                    if (sample.has_error()) break;
+                    const auto at=ns();
+                    Header copy{};
+                    const ChunkStamp stamp(sample.value());
+                    uint32_t crc=0;
+                    uint64_t processing=0;
                     {
-                        log.event("end_take",head.stream,head.sequence,0);
-                        logic.end(head);
-                        ended[i] = true;
-                        if (std::all_of(ended.begin(),ended.end(),[](bool done) { return done; })) logic.drained(head);
-                        continue;
+                        Received hold(sub, sample.value());
+                        const auto& head = hold.header();
+                        if (head.stream != streams[i] || ended[i]) throw std::runtime_error("unexpected input stream state");
+                        if (isEnd(head))
+                        {
+                            log.event("end_take",head.stream,head.sequence,0);
+                            logic.end(head);
+                            ended[i] = true;
+                            if (std::all_of(ended.begin(),ended.end(),[](bool done) { return done; })) logic.drained(head);
+                            break;
+                        }
+                        copy=head;
+                        crc=fingerprint(bytes(head),head.bytes);
+                        log.message("take",copy,stamp,crc,at,at>=copy.sentNs ? at-copy.sentNs : 0);
+                        const auto begin=ns();
+                        logic.consume(head);
+                        processing=ns()-begin;
                     }
-                    copy=head;
-                    crc=fingerprint(bytes(head),head.bytes);
-                    log.message("take",copy,stamp,crc,at,at>=copy.sentNs ? at-copy.sentNs : 0);
-                    const auto begin=ns();
-                    logic.consume(head);
-                    processing=ns()-begin;
+                    // The handle has now released the sample. Only use the local metadata.
+                    log.message("release",copy,stamp,crc,ns(),processing);
                 }
-                // The handle has now released the sample. Only use the local metadata.
-                log.message("release",copy,stamp,crc,ns(),processing);
             }
         }
         logic.afterDispatch();
@@ -548,7 +559,7 @@ int main(int argc, char** argv)
         if (argc < 2 || std::string(argv[1]) == "--help")
         {
             std::cout << "driveipc publish|consume|stress|reserve|inspect|source-info [--manifest FILE|--capture FILE]"
-                         " [--sync strict|adaptive] [--prefetch on|off (lidar)]\n";
+                         " [--sync strict|indexed|adaptive] [--batch 1..8] [--prefetch on|off (lidar)]\n";
             return argc < 2 ? 2 : 0;
         }
         const Options args(argc, argv);

@@ -177,6 +177,7 @@ def trace_rows(path):
 def stats(run):
     paths = sorted(run.glob("trace-*.tsv"))
     published, ingress, read_times, publish_times = {}, {}, {}, {}
+    read_blocks = []
     mismatch = set()
     completed = 0
     counts = dict.fromkeys(("loan_failed","loan_wait_ns","overflow_observed","recovered"),0)
@@ -194,6 +195,8 @@ def stats(run):
             key = (stream, seq)
             if event == "loan":
                 loans[key] = (row["pid"], identity(row)[:3], int(row["ns"]))
+            elif event == "read_block_ns" and stream == "lidar":
+                read_blocks.append(int(row["value"]))
             elif event == "read_ns":
                 read_times.setdefault(stream, []).append(int(row["value"]))
             elif event == "publish_done":
@@ -289,7 +292,8 @@ def stats(run):
                 "handler_p95_ns":percentile(work.get(stream),.95)}
     for step, delays in durations.items():
         perception[step+"_samples"] = len(delays)
-        perception[step+"_p95_ns"] = percentile(delays,.95)
+        for p in (50,95,99):
+            perception[f"{step}_p{p}_ns"] = percentile(delays,p/100)
     perception.update(inference_frames=len(inference),inference_p50_ns=percentile(inference,.5),
                       inference_p95_ns=percentile(inference,.95))
     fanout = {stream:0 for stream in published}
@@ -307,6 +311,7 @@ def stats(run):
             "chunk_audit":{"fanout_by_stream":fanout, "completed_publishes":completed, "takes":takes, "releases":releases,
                            "unreleased_takes":unmatched, "mismatches":len(mismatch),
                            "first_mismatches":sorted(mismatch)[:5]},
+            "lidar_read_block_p95_ns":percentile(read_blocks,.95),
             "read_p95_ns":{s:percentile(v,.95) for s,v in read_times.items()},
             "publish_call_p95_ns":{s:percentile(v,.95) for s,v in publish_times.items()},
             "perception":perception, "published":{stream:len(items) for stream,items in published.items()},
@@ -493,7 +498,9 @@ def supervise(args, out):
                     if args.calibration:
                         switch += ("--calibration", args.calibration)
                 if label == "fusion":
-                    switch += ("--sync", args.sync)
+                    switch += ("--sync", args.sync, "--duration", args.duration, "--offset-us", clock.start-clock.first)
+                if label == "planning":
+                    switch += ("--batch", args.batch)
                 if label == "vision":
                     switch += ("--model", args.model, "--vision-threads", args.vision_threads, "--confidence", args.confidence)
                 node(label, "consume", "--role", label, "--queue", args.queue, "--qos", args.qos, *switch)
@@ -572,7 +579,8 @@ def main():
     p.add_argument("--vision-threads", type=int, default=2)
     p.add_argument("--confidence", type=float, default=0.35)
     p.add_argument("--speed", type=float, default=1, help="replay clock multiplier (0.1–4); the first pass keeps source UTC")
-    p.add_argument("--sync", choices=("strict","adaptive"), default="strict", help="fusion wait policy")
+    p.add_argument("--sync", choices=("strict","indexed","adaptive"), default="strict", help="fusion wait policy")
+    p.add_argument("--batch", type=int, choices=range(1,9), default=8, help="max rule inputs per wakeup")
     p.add_argument("--prefetch", choices=("off","on"), default="off", help="two-slot LiDAR read-ahead")
     p.add_argument("--duration", type=int, default=0, help="limit each pass to the first N source seconds; 0 means full input")
     p.add_argument("--start", type=float, default=0, help="seconds from first sensor sample")

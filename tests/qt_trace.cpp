@@ -62,6 +62,32 @@ void exerciseStorage(const QTemporaryDir& dir)
           && QFile::exists(saved+"result.json") && QFile::exists(dir.filePath("pending/capture.drive")),"preserve other files");
 }
 
+void exerciseComparison()
+{
+    QTemporaryDir dir;
+    QWidget parent;
+    for (int n:{1,2})
+    {
+        const auto path=dir.filePath(QString::number(n));
+        check(QDir().mkpath(path),"create comparison fixture");
+        const auto config=n==1 ? QJsonObject{} : QJsonObject{{"sync","indexed"},{"batch",8}};
+        const QJsonObject result{{"scenario","replay"},{"status","passed"},{"config",config},
+            {"perception",QJsonObject{{"lidar_to_decision_p95_ns",n*1000000}}}};
+        write(path+"/result.json",QJsonDocument(result).toJson());
+    }
+    console::compareReplays(&parent,dir.path(),dir.filePath("2"));
+    auto* dialog=parent.findChild<QDialog*>("replayComparison");
+    check(dialog && dialog->isVisible(),"comparison opens");
+    auto* table=dialog->findChild<QTableWidget*>();
+    check(table && table->item(1,1)->text()=="strict" && table->item(1,2)->text()=="indexed" &&
+          table->item(6,1)->text()=="1.00" && table->item(6,2)->text()=="2.00","legacy and new replay metrics");
+    const auto pickers=dialog->findChildren<QComboBox*>();
+    check(pickers.size()==2,"two replay selectors");
+    pickers[1]->setCurrentIndex(pickers[0]->currentIndex());
+    check(!table->rowCount(),"do not compare a run with itself");
+    dialog->close();
+}
+
 void exerciseBev(const QTemporaryDir& dir)
 {
     console::SubscriberPanel panel;
@@ -83,6 +109,16 @@ void exerciseBev(const QTemporaryDir& dir)
     check(panel.sourceStamp(0)==1000100 && panel.sourceStamp(1)==1000000 && panel.sourceStamp(2)==2990000,"loop time maps to original camera");
     check(key && timing && key->text().contains("红点") && timing->text().contains("-10.0 ms"),
           "compensated radar is eligible for the overlay");
+    const auto aligned=QByteArray(valid).replace("\"history\":","\"speed\":18,\"utc_us\":3300000,\"history\":")
+        .replace("\"ego\":","\"speed\":10,\"pose_before_us\":2999000,\"pose_after_us\":3004000,\"ego\":");
+    write(path,aligned);
+    panel.refresh(dir.path(),true);
+    auto* speed=panel.findChild<QLabel*>("alignedSpeed");
+    check(speed && speed->text()=="36.0 km/h" && speed->toolTip().contains("64.8 km/h")
+          && panel.sourceStamp(3)==2999000,"display fused speed and preserve latest pose separately");
+    write(path,QByteArray(aligned).replace("\"seq\":5,\"utc_us\":3000000","\"seq\":6,\"utc_us\":3000000"));
+    panel.refresh(dir.path(),true);
+    check(speed->text()=="—","do not display a speed from a different cloud");
     write(path,QByteArray(valid).replace("2990000,\"calibrated","2980000,\"calibrated"));
     panel.refresh(dir.path(),true);
     check(!key->text().contains("红点") && timing->text().contains("未叠加"),"reject wrong radar stamp");
@@ -321,6 +357,7 @@ int main(int argc, char** argv)
         exerciseStorage(dir);
         exerciseTelemetry();
         exerciseBev(dir);
+        exerciseComparison();
         check(argc == 2, "missing sample trace");
         console::TraceIndex archive;
         check(archive.refresh(QString::fromLocal8Bit(argv[1])), "read exported trace");

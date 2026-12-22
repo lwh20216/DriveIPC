@@ -15,6 +15,48 @@ void test(bool ok, const char* detail)
     if (!ok) throw std::runtime_error(detail);
 }
 
+void checkReplayIndex(const std::string& manifest)
+{
+    using namespace drive;
+    // Tie at 150 ms goes to the earlier radar. The last radar is excluded
+    // by the exclusive end of the selected range.
+    std::ofstream(manifest) << "100000 radar sensor\n150000 lidar sensor\n175000 lidar sensor\n"
+                            << "200000 radar sensor\n290000 lidar sensor\n300000 radar sensor\n";
+    auto source=openManifest(manifest);
+    Fusion indexed("","indexed",source.get(),0,200000);
+    std::vector<TrackMeta> results;
+    const auto collect=[&](const FusionFrame& frame) { results.push_back(frame.meta); };
+    struct Packet { Header header; Result summary; CloudMeta cloud; };
+    const auto send=[&](Kind kind,uint64_t stamp) {
+        const bool lidar=kind==Kind::Cloud;
+        Packet packet{{MAGIC,kind,1,stamp,0,uint32_t(sizeof(Result)+(lidar ? sizeof(CloudMeta) : 0)),
+                      lidar ? CLOUD_FORMAT : RADAR_POWER_MAGIC},{},{}};
+        indexed.accept(packet.header,collect);
+    };
+    indexed.accept({MAGIC,Kind::Pose,0,0,0,0,END_OF_STREAM},collect);
+    send(Kind::Cloud,150000);
+    test(results.empty(),"index cannot invent a pending sample");
+    send(Kind::RadarResult,100000);
+    test(results.size()==1 && results.back().radarUs==100000,"early nearest match on tie");
+    send(Kind::Cloud,175000);
+    test(results.size()==1,"wait for closer future sample");
+    send(Kind::RadarResult,200000);
+    send(Kind::Cloud,290000);
+    test(results.size()==3 && results[1].radarUs==200000 && !results[2].radarUs,"exclusive end, no match");
+    send(Kind::RadarResult,1050000);
+    send(Kind::Cloud,1100000);
+    test(results.size()==4 && results.back().radarUs==1050000,"loop remaps the selected timestamps");
+
+    Fusion seek("","indexed",source.get(),50000,0);
+    seek.accept({MAGIC,Kind::Pose,0,0,0,0,END_OF_STREAM},collect);
+    Packet packet{{MAGIC,Kind::Cloud,1,150000,0,sizeof(Result)+sizeof(CloudMeta),CLOUD_FORMAT},{},{}};
+    seek.accept(packet.header,collect);
+    test(results.size()==4,"seek waits for first eligible radar");
+    packet.header={MAGIC,Kind::RadarResult,1,200000,0,sizeof(Result),RADAR_POWER_MAGIC};
+    seek.accept(packet.header,collect);
+    test(results.size()==5 && results.back().radarUs==200000,"discard pre-seek candidate");
+}
+
 void checkFusion()
 {
     using namespace drive;
@@ -92,6 +134,7 @@ int main()
             test(failed,"prefetch error propagation");
         }
         { drive::Prefetch cancelled(*input,frames); }
+        checkReplayIndex(list);
         std::ofstream(list) << "20 lidar ../sensor\n";
         bool rejected=false;
         try { drive::openManifest(list); } catch (const std::runtime_error&) { rejected=true; }

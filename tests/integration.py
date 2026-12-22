@@ -219,6 +219,20 @@ def main():
                         "--capture",str(packet),"--model","off","--output",str(regress)],check=True,timeout=40)
         verdict = json_file(regress)
         assert verdict["status"]=="passed" and verdict["topics"]["tracks"]["samples"]==counts["lidar"]
+        # Exercise the real capture reader, a seek, and two loops. All six
+        # downstream topics must agree with single-take strict replay.
+        from regression import algorithm_rows
+        references = []
+        for sync, batch in (("strict", "1"), ("indexed", "8")):
+            dest = output/("seek-"+sync)
+            subprocess.run(runner+["--capture",str(packet),"--output",str(dest),"--model","off",
+                                   "--start","0.1","--loops","2","--no-record","--sync",sync,"--batch",batch],
+                           check=True,timeout=35)
+            result = json_file(dest)
+            assert result["status"] == "passed" and result["published"]["tracks"] == 14
+            assert not result["perception"]["sync_deadline_frames"]
+            references.append(algorithm_rows(dest,result["published"]))
+        assert references[0] == references[1], "indexed capture changed downstream outputs"
         replay_controls(runner,local_manifest,output)
         if args.manifest:
             replay = output/"replay"

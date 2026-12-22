@@ -48,7 +48,8 @@ struct Decision
 class Fusion
 {
   public:
-    explicit Fusion(const std::string& calibration, const std::string& sync = "strict");
+    explicit Fusion(const std::string& calibration, const std::string& sync = "strict",
+                    const Dataset* source = nullptr, uint64_t offsetUs = 0, uint64_t durationUs = 0);
     ~Fusion();
     uint64_t waitNs() const;
     void expire(const std::function<void(const FusionFrame&)>& publish);

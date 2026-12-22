@@ -11,6 +11,7 @@
 #include <QDialogButtonBox>
 #include <QDir>
 #include <QFile>
+#include <QFileDialog>
 #include <QHeaderView>
 #include <QJsonDocument>
 #include <QPainter>
@@ -187,6 +188,102 @@ QString displayValue(const QJsonObject& o, const char* key, int decimals=0)
 quint64 utc(const QJsonObject& o) { return o.value("utc_us").toInteger(); }
 } // namespace
 
+void compareReplays(QWidget* parent,const QString& runs,const QString& current)
+{
+    auto* dialog=new QDialog(parent);
+    dialog->setWindowTitle("回放策略对比");
+    dialog->setObjectName("replayComparison");
+    dialog->setAttribute(Qt::WA_DeleteOnClose);
+    dialog->resize(800,630);
+    auto* layout=new QVBoxLayout(dialog);
+    auto* selectors=add(layout,new QHBoxLayout);
+    const auto picker=[&](const QString& title) {
+        add(selectors,new QLabel(title));
+        auto* box=add(selectors,new QComboBox,1);
+        box->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+        box->setMinimumContentsLength(12);
+        return box;
+    };
+    auto* left=picker("基线");
+    auto* right=picker("对照");
+    auto* browse=add(selectors,new QPushButton("添加结果…"));
+    auto* note=paragraph(layout);
+    note->setObjectName("comparisonNote");
+    auto* grid=add(layout,table(dialog,{"指标","基线","对照"}),1);
+    grid->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
+    const auto load=[left,right](const QString& dir) {
+        const auto path=QDir(dir).absolutePath();
+        const auto existing=right->findData(path);
+        if (existing>=0) return existing;
+        const auto result=object(readFile(fileIn(path,"result.json")));
+        if (result["scenario"]!="replay" || result["status"]!="passed") return -1;
+        for (auto* box:{left,right}) box->addItem(QDir(path).dirName(),path);
+        return right->count()-1;
+    };
+    if (!current.isEmpty()) load(current);
+    const QDir root(runs);
+    for (const auto& name:root.entryList(QDir::Dirs|QDir::NoDotAndDotDot,QDir::Time))
+        load(root.filePath(name));
+    if (left->count()>1) left->setCurrentIndex(1);
+    const auto update=[left,right,note,grid] {
+        const auto result=[](QComboBox* box) {
+            return box->currentIndex()<0 ? QJsonObject{} :
+                object(readFile(fileIn(box->currentData().toString(),"result.json")));
+        };
+        const auto a=result(left), b=result(right);
+        if (a["status"]!="passed" || b["status"]!="passed" || left->currentIndex()==right->currentIndex())
+        {
+            note->setText("请选择两份不同的已通过回放结果。可从其他运行目录添加 result.json。");
+            grid->setRowCount(0);
+            return;
+        }
+        const auto ca=a["config"].toObject(), cb=b["config"].toObject();
+        bool comparable=a["published"]==b["published"];
+        for (auto key:{"manifest","capture","calibration","start","duration","loops","repeat","speed",
+                       "no_record","queue","qos","model","confidence","vision_threads"})
+            comparable &= ca[key]==cb[key];
+        for (auto* box:{left,right})
+            comparable &= QFileInfo(fileIn(box->currentData().toString(),"control.log")).size()==0;
+        note->setText(comparable ? "输入配置与帧数一致。耗时为毫秒，CPU 以单核为 100%，缺失项显示 —。"
+                                 : "输入、运行条件或帧数不同，或有回放控制记录。仅供查看，不宜直接比较。");
+        tint(note,comparable ? Palette::track : Palette::amber);
+        Rows rows;
+        const auto column=[](const QJsonObject& r) {
+            const auto c=r["config"].toObject(), p=r["perception"].toObject(), usage=r["resources"].toObject();
+            const auto planning=r["streams"].toObject()["planning/tracks"].toObject();
+            const auto fmt=[](const QJsonValue& n,double scale=1.,int digits=0) {
+                return n.isDouble() ? QString::number(n.toDouble()/scale,'f',digits) : QString("—");
+            };
+            const auto ms=[&](const QJsonValue& n) { return fmt(n,1e6,2); };
+            const auto input=c["capture"].isString() ? c["capture"].toString() : c["manifest"].toString();
+            const QFileInfo file(input);
+            return QStringList{file.fileName()=="manifest.tsv" ? file.dir().dirName() : file.fileName(),
+                c["sync"].toString("strict"),QString::number(c["batch"].toInt(1)),c["prefetch"].toString("off"),
+                fmt(p["lidar_to_decision_samples"]),ms(p["lidar_to_decision_p50_ns"]),
+                ms(p["lidar_to_decision_p95_ns"]),ms(p["lidar_to_decision_p99_ns"]),ms(planning["p95_ns"]),
+                ms(r["read_p95_ns"].toObject()["lidar"]),ms(r["lidar_read_block_p95_ns"]),fmt(p["camera_frames"]),fmt(p["radar_frames"]),
+                fmt(p["pose_frames"]),fmt(p["sync_deadline_frames"]),fmt(p["degraded_frames"]),
+                fmt(usage["cpu_pct_p50"],1,1),fmt(usage["peak_sampled_pss_kib"],1024,1)};
+        };
+        const auto x=column(a), y=column(b);
+        const QStringList labels{"输入","融合策略","每次取样上限","点云预读","规则输出帧数","端到端 P50","端到端 P95",
+            "端到端 P99","融合 → 规则 P95","点云读取 P95","发布端读阻塞 P95","相机匹配帧","雷达匹配帧","位姿有效帧",
+            "超时帧","降级标记帧","CPU 中位数 (%)","采样峰值 PSS (MiB)"};
+        for (int i=0;i<labels.size();++i) rows.append({labels[i],x.value(i),y.value(i)});
+        fill(grid,rows);
+    };
+    for (auto* box:{left,right}) QObject::connect(box,&QComboBox::currentIndexChanged,dialog,update);
+    QObject::connect(browse,&QPushButton::clicked,dialog,[=] {
+        const auto file=QFileDialog::getOpenFileName(dialog,"选择回放结果",runs,"回放结果 (result.json)");
+        if (file.isEmpty()) return;
+        const int index=load(QFileInfo(file).absolutePath());
+        if (index<0) note->setText("该文件不是已通过的回放结果，请重新选择。");
+        else right->setCurrentIndex(index);
+    });
+    update();
+    dialog->show();
+}
+
 SubscriberPanel::SubscriberPanel(QWidget* parent) : QWidget(parent)
 {
     auto* layout=new QVBoxLayout(this);
@@ -296,7 +393,8 @@ SubscriberPanel::SubscriberPanel(QWidget* parent) : QWidget(parent)
     vision_=card(metricsList,"视觉",true);
     cloud_=card(metricsList,"点云",true);
     radar_=card(metricsList,"雷达",true);
-    pose_=card(metricsList,"位姿",true);
+    pose_=card(metricsList,"融合车速",true);
+    pose_->setObjectName("alignedSpeed");
     decision_=card(metricsList,"模拟规则",true);
     split->addWidget(detail);
     split->setSizes({350,255});
@@ -454,7 +552,17 @@ void SubscriberPanel::render()
     const auto pose=streams["pose"].toObject(),decision=streams["decision"].toObject();
     const auto tracks=streams["tracks"].toObject(),vision=streams["vision"].toObject();
     const auto cameraTime=quint64(tracks["camera_us"].toInteger());
-    sourceStamps_={sourceTime(utc(vision)),sourceTime(utc(cloud)),sourceTime(utc(radar)),sourceTime(utc(pose))};
+    const auto ref=utc(cloud);
+    const bool same=ref && utc(tracks)==ref && cloud["seq"].isDouble() && cloud["seq"]==tracks["seq"];
+    const bool aligned=same && tracks["pose_valid"].toBool();
+    const auto before=quint64(tracks["pose_before_us"].toInteger());
+    const auto after=quint64(tracks["pose_after_us"].toInteger());
+    // Raw publisher preview needs an actual source sample, not the interpolation time.
+    auto rawPose=utc(pose);
+    if (aligned && before && before==after) rawPose=before;
+    else if (aligned && before && before<=ref && ref<=after)
+        rawPose=ref-before<=after-ref ? before : after;
+    sourceStamps_={sourceTime(utc(vision)),sourceTime(ref),sourceTime(utc(radar)),sourceTime(rawPose)};
 
     const auto tab=tabs_->currentIndex();
     if (defer_ || tab<0 || rendered_[tab]) return;
@@ -520,7 +628,6 @@ void SubscriberPanel::render()
         fill(targets_,data);
         return;
     }
-    const auto ref=utc(cloud);
     const auto age=[ref](quint64 t) {
         return t && ref ? QString::number((qint64(t)-qint64(ref))/1000.,'f',1)+" ms" : QString("—");
     };
@@ -530,12 +637,16 @@ void SubscriberPanel::render()
         QString("蓝框 相机  ·  绿框 相机+雷达  ·  紫框 雷达  ·  灰框 聚类%1%2")
             .arg(scene_->radarAligned() ? "  ·  红点 强度峰" : "")
             .arg(scene_->hasFov() ? "" : "  ·  无视场数据"));
-    const bool same=ref && utc(tracks)==ref && cloud["seq"]==tracks["seq"];
+    QStringList syncState;
+    const auto flags=same ? tracks["flags"].toInt() : 0;
+    if (flags & drive::SYNC_DEADLINE) syncState<<"等待超时";
+    if (flags & drive::SYNC_RADAR_REUSED) syncState<<"雷达复用";
+    if (syncState.isEmpty() && (flags & drive::SYNC_DEGRADED)) syncState<<"降级";
     timing_->setText(QString("LiDAR #%1  ·  相机 %2  ·  雷达 %3  ·  位姿%4%5")
         .arg(displayValue(cloud,"seq"),same && cameraTime && cameraTime==utc(vision) ? age(cameraTime) : "未对齐",
              scene_->radarAligned() ? age(utc(radar)) : "未叠加",
-             same && tracks["pose_valid"].toBool() ? "有效" : "未对齐",
-             tracks["flags"].toInt() & drive::SYNC_DEADLINE ? " · 等待超时" : ""));
+             aligned ? "有效" : "未对齐",
+             syncState.isEmpty() ? QString{} : " · "+syncState.join(" · ")));
     timing_->setToolTip(QString("点云时间 %1 µs · 雷达与相机相对点云的采集时差 · 上次 BEV 绘制 %2 ms")
                         .arg(ref).arg(scene_->lastPaintNs()/1e6,0,'f',2));
     vision_->setText(vision.empty() ? "—" : vision["model"].isString() ?
@@ -548,10 +659,21 @@ void SubscriberPanel::render()
         .arg(displayValue(cloud,"b"),displayValue(cloud,"count")).arg(cloud["point_count"].toInt(cloud["points"].toArray().size())));
     radar_->setText(radar.empty() ? "—" : !radar["calibrated"].toBool() ? "缺少外参" :
         QString("%1 峰   %2").arg(displayValue(radar,"count"),scene_->radarAligned() ? "已配准" : "独立"));
-    pose_->setText(!pose["speed"].isDouble() ? "—" : QString("%1 km/h").arg(pose["speed"].toDouble()*3.6,0,'f',1));
-    pose_->setToolTip(QString("航向 %1° · X %2 · Y %3 m · 累计 %4 m")
+    const auto speed=[](const QJsonObject& sample) {
+        return sample["speed"].isDouble() ? QString::number(sample["speed"].toDouble()*3.6,'f',1)+" km/h" : QString("—");
+    };
+    pose_->setText(aligned ? speed(tracks) : "—");
+    const auto ego=tracks["ego"].toArray();
+    QStringList details;
+    if (aligned && ego.size()==3)
+        details << QString("融合帧 #%1 · 航向 %2° · X %3 · Y %4 m").arg(displayValue(tracks,"seq"))
+            .arg(ego[2].toDouble()*180/3.141592653589793,0,'f',1).arg(ego[0].toDouble(),0,'f',1).arg(ego[1].toDouble(),0,'f',1);
+    details << QString("最新状态 %1 · 相对点云 %2 · 累计 %3 m")
+        .arg(speed(pose),age(utc(pose)),displayValue(pose,"distance_m",1));
+    details << QString("最新航向 %1° · X %2 · Y %3 m")
         .arg(pose["yaw"].isDouble() ? QString::number(pose["yaw"].toDouble()*180/3.141592653589793,'f',1) : "—")
-        .arg(displayValue(pose,"x",1),displayValue(pose,"y",1),displayValue(pose,"distance_m",1)));
+        .arg(displayValue(pose,"x",1),displayValue(pose,"y",1));
+    pose_->setToolTip(details.join('\n'));
     const auto code=decision["count"].toInt();
     const bool evaluated=same && ref==utc(decision) && decision["seq"]==tracks["seq"];
     decision_->setText(!evaluated ? "等待同帧" : !code ? "未评估" :

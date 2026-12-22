@@ -35,6 +35,7 @@ T* add(QBoxLayout* layout,T* child,int stretch=0)
 QLabel* paragraph(QBoxLayout* parent,const QString& text={});
 QVBoxLayout* tabPage(QTabWidget* tabs,const QString& name);
 void configureTable(QTableView* view);
+void compareReplays(QWidget* parent,const QString& runs,const QString& current);
 
 using Rows = QList<QStringList>;
 QByteArray readFile(const QString& file);
