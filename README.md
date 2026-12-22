@@ -2,6 +2,8 @@
 
 [English](README.en.md) · [架构](docs/ARCHITECTURE.md) · [数据与部署](docs/DATASETS.md) · [Qt 工作台](docs/CONSOLE.md) · [实验与实测结果](docs/EXPERIMENTS.md)
 
+[**v3.4.0 发布说明**](https://github.com/lwh20216/DriveIPC/releases/tag/v3.4.0) · 新增离线预匹配、限时同步、批量取样和可选的 LiDAR 双缓冲预读。Qt 支持对比两次回放的实测结果。
+
 DriveIPC 是基于 **iceoryx Classic 2.0.8** 的 Linux/C++ 多传感器进程间通信与数据处理平台。四个发布进程按采集时间回放 Boreas，相机、激光雷达、毫米波雷达和车辆状态各有独立处理进程。结果经 iceoryx 再发布，供时间对齐、跟踪、离线规则和观测进程使用。
 
 项目关注三个可检验的问题。多个进程是否读到了同一块共享内存？队列积压或读者异常退出时会发生什么？在相同负载下，各种 IPC 机制用了多少时间、CPU 和内存？
@@ -48,6 +50,33 @@ build/drive-console --open-run runs/route-a
 每次运行使用新的输出目录。程序自行启动和关闭配套的 RouDi，实例之间互斥。回放默认按原速、阻塞式队列运行。`--duration 10` 限制输入时间，`--no-record` 关闭录像，`--model off` 保留相机解码和彩色预览，跳过模型推理。更多选项见 [部署说明](docs/DATASETS.md)。
 
 在[工作台](docs/CONSOLE.md)点击拓扑节点查看收发关系，双击共享内存页的样本对照多个读者的持有时间。运行 `build/drive-console --trace docs/lidar-196.tsv` 可直接查看单帧事件，无需数据集或 RouDi。
+
+## 回放策略与性能对比
+
+Qt 新开场景默认使用**离线预匹配**，命令行 `tools/run.py` 默认使用**严格同步**。两者默认每次最多取 8 帧，点云预读关闭。打开历史运行时，工作台会恢复当时的策略。没有批量参数的旧记录按单帧取样显示。
+
+| `--sync` | 工作台选项 | 何时输出融合结果 |
+| --- | --- | --- |
+| `strict` | 严格同步 | 等各路采集时间到达参考时刻，再在时间窗内选最近样本。适合作为对照基线。 |
+| `indexed` | 离线预匹配 | 根据清单或录像提前选定时间戳，跳过不必要的等待。实际处理结果仍需经 iceoryx 到达。 |
+| `adaptive` | 限时同步 | 从点云入队起，对雷达、相机、位姿分别设置 80、115、130 ms 的并行等待预算，记录超时、雷达复用与降级状态。 |
+
+`--batch 1` 恢复单帧取样，`--batch 8` 允许规则进程在一次唤醒后连续处理最多 8 帧。`--prefetch on` 让发布进程在后台预读点云文件，写入共享 Chunk 前增加一次复制。它可能降低发布抖动，也会增加内存和 CPU 开销。
+
+在工作台点击「策略对比」可选择两份已通过的回放结果。要在命令行复现对照，先准备路线 A，再从仓库根目录执行以下命令。每次实验使用新的输出目录。
+
+```bash
+# 按 Qt 默认策略回放 30 秒
+python3 tools/run.py --sync indexed --batch 8 --prefetch off --duration 30 --no-record
+
+# 依次测试严格单帧、严格批量、预匹配批量，并核对六路业务输出
+python3 tools/replay_ab.py runs/compare-indexed --indexed --seconds 30 --repeats 2
+
+# 单独测试限时同步和不同缓存条件下的预读效果
+python3 tools/replay_ab.py runs/compare-prefetch --seconds 30 --repeats 2
+```
+
+在 4 vCPU 虚拟机上，Boreas A、B 各取前 30 秒，原速、预热缓存、启用 NanoDet、关闭录制与预读，每组跑两轮。由严格单帧切换到预匹配批量后，**LiDAR 发布到规则输出的 P95** 分别从 254.57 降至 78.18 ms、从 256.84 降至 79.67 ms。该指标包含融合等待和业务处理，不含发布前读盘和 Qt 渲染。[查看分组结果与适用范围](https://github.com/lwh20216/DriveIPC/releases/tag/v3.4.0)。
 
 ## 验证边界
 
