@@ -18,14 +18,12 @@ A Linux / C++ zero-copy multi-process communication, sensor replay, and observab
 
 ![DriveIPC live multi-sensor replay and zero-copy monitoring demo](docs/assets/demo.gif)
 
-> Live 1× multi-process replay of **Boreas Route A** in the light Qt 6 workbench (`indexed` + `batch=8`). Left: synchronized raw input previews. Right: measured BEV LiDAR points, radar intensity peaks, camera FOV, 3D tracks, and NanoDet RGB detections. Center: starts with the 10-topic **IPC topology DAG** (green edges denote multi-reader same-chunk matches verified by segment, offset, size, and CRC32), then switches to **shared memory pool utilization, peak markers, and live chunk fanout rows** (`2 / 0x...` segment/offset and release state).
+> 5-second live 1× multi-process replay of **Boreas Route A** in the light Qt 6 workbench (`indexed` + `batch=8`). Left: synchronized 4-sensor raw input previews. Center: live 10-topic **IPC topology DAG** (green edges denote multi-reader same-chunk matches verified by segment, offset, size, and CRC32). Right: real-time BEV LiDAR points, radar intensity peaks, camera FOV, 3D tracks, and NanoDet RGB detections.
 
 <details>
-<summary>High-resolution screenshots (workbench / shared memory / single-frame chunk timeline)</summary>
+<summary>View high-resolution screenshot</summary>
 
-| Live Topology & Sensor Fusion | Shared Memory Pools & Chunk Fanout | Single-Frame Zero-Copy Timeline (LiDAR #196) |
-| :---: | :---: | :---: |
-| ![Workbench](docs/assets/workbench.png) | ![Shared Memory & Chunks](docs/assets/shared-memory.png) | ![Chunk Gantt Timeline](docs/screenshots/chunk-timeline.png) |
+![DriveIPC workbench: live IPC topology and multi-sensor fusion](docs/assets/workbench.png)
 
 </details>
 

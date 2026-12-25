@@ -18,14 +18,12 @@
 
 ![DriveIPC 实时多传感器回放与零拷贝观测演示](docs/assets/demo.gif)
 
-> 画面为 **Boreas 路线 A** 的真实多进程 1× 回放（Qt 6 浅色工作台，`indexed` + `batch=8`）：左侧同步预览四路原始输入，右侧实时绘制实测 BEV 点云、雷达强度峰、相机水平视场、3D 跟踪框与 NanoDet 彩色检测；中栏前半段展示 10 主题实时 **IPC 拓扑 DAG**（绿线代表段号、偏移、长度与 CRC32 均核验通过的多读者同块匹配），后半段切换展示 **共享内存池利用率、琥珀色历史峰值与多读者 Chunk 扇出表**（含 `2 / 0x...` 共享地址与实时释放状态）。
+> 画面为 **Boreas 路线 A** 的 5 秒真实多进程 1× 实时回放（Qt 6 浅色工作台，`indexed` + `batch=8`）：左侧同步预览四路原始输入，中栏实时刷新 10 主题 **IPC 拓扑 DAG**（绿线表示段号、偏移、长度与 CRC32 均核验通过的多读者同块匹配），右侧同步绘制实测 BEV 点云、雷达强度峰、相机视场、3D 跟踪框与 NanoDet 彩色检测。
 
 <details>
-<summary>查看高清静态截图（工作台 / 共享内存池 / 单帧 Chunk 甘特时间线）</summary>
+<summary>查看高清静态截图</summary>
 
-| 实时拓扑与多传感器融合 | 共享内存池与 Chunk 扇出 | 单帧零拷贝时间线（LiDAR #196） |
-| :---: | :---: | :---: |
-| ![工作台主界面](docs/assets/workbench.png) | ![共享内存与 Chunk](docs/assets/shared-memory.png) | ![Chunk 甘特时间线](docs/screenshots/chunk-timeline.png) |
+![DriveIPC 工作台主界面：实时拓扑与多传感器融合](docs/assets/workbench.png)
 
 </details>
 
